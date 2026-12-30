@@ -1,6 +1,7 @@
 //! `POST …/stream`: a persistent stream into a guest, from the request to the relay's end.
 
-use super::{audit, on_guest, open_agent_raw, unless_gone, Ctx, Meta, Query, Streamed, LOG};
+use super::command::runs_in;
+use super::{audit, on_guest, open_agent_raw, session, unless_gone, Ctx, Meta, Query, Streamed, LOG};
 use crate::agent::{self, Agent, AgentError, AgentIo};
 use crate::audit::kind;
 use crate::db::Row;
@@ -132,25 +133,34 @@ pub(super) async fn stream(
         BrokerError::bad("stream requires an HTTP/1.1 upgradeable connection")
     })?;
     let app = &ctx.app;
+    let sid = session(row)?;
     let slot = app.long_call(&ctx.client)?;
     let app2 = app.clone();
     let row2 = row.clone();
     let req2 = connect_req.clone();
     let opened = async move {
-        let mut ag = open_agent_raw(&app2, &row2).await?;
-        let _: proto::Ok = ag.roundtrip(ty::CONNECT, &req2, ty::OK).await?;
-        Ok::<_, AgentError>(ag)
+        let opened = open_agent_raw(&app2, &row2).await;
+        // The guest's id is kept by a resume: a stream asked for in one session connects to
+        // nothing in the next. The connection is to the guest that ran when it was made, so one
+        // made while the sandbox runs this session still is this session's (SEC-STATE-01).
+        if !runs_in(&app2.db(), row2.id, &sid)? {
+            return Err(BrokerError::not_running(&row2));
+        }
+        let mut ag = opened.map_err(|e| on_guest(&app2, e, &row2, "a stream"))?;
+        match ag.roundtrip::<_, proto::Ok>(ty::CONNECT, &req2, ty::OK).await {
+            Ok(_) => Ok(ag),
+            Err(AgentError::Refused { code, .. }) if code == proto::code::IO_ERROR => {
+                Err(BrokerError::upstream("could not connect to the guest target"))
+            }
+            Err(e) => Err(on_guest(&app2, e, &row2, "a stream")),
+        }
     };
     let ag = match meta
         .timings
         .timed("stream", async { unless_gone(&meta.hangup, opened).await })
         .await
     {
-        Some(Ok(ag)) => ag,
-        Some(Err(AgentError::Refused { code, .. })) if code == proto::code::IO_ERROR => {
-            return Err(BrokerError::upstream("could not connect to the guest target"));
-        }
-        Some(Err(e)) => return Err(on_guest(app, e, row, "a stream")),
+        Some(r) => r?,
         None => return Err(BrokerError::client_gone()),
     };
     if meta.gone.load(Ordering::SeqCst) {

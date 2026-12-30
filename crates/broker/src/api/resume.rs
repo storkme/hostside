@@ -687,7 +687,9 @@ async fn resume_refused(app: &App, meta: &mut Meta, row: &Row, runner: &runner::
             ));
         }
     }
-    app.runner_err(row, e, "a resume")
+    // The row as it now is, under the resume's lock: a start wrote its own session before it asked.
+    let now = app.row(row.id);
+    app.runner_err(now.as_ref().unwrap_or(row), e, "a resume")
 }
 
 /// A resume's place in `Db::resuming`, given up when this is dropped, however

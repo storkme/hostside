@@ -267,7 +267,8 @@ async fn restart_applies_overdue_limit_before_first_answer() {
     let launch = || tokio::process::Command::new(env!("CARGO_BIN_EXE_hostsided"))
         .arg("--config").arg(&config).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap();
     async fn connect(path: &std::path::Path) -> tokio::net::UnixStream {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        // Only ends a test whose broker never comes: a busy machine may take seconds to start one.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             if let Ok(stream) = tokio::net::UnixStream::connect(path).await { return stream; }
             assert!(tokio::time::Instant::now() < deadline, "broker did not listen");

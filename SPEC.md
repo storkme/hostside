@@ -1481,7 +1481,15 @@ back.
   stopped that way is resumed, or copied by `source.from`, as it then is.
   A client that needs an upload whole before a stop waits for the upload's
   answer first. An upload under way counts as use for the idle rule, as a
-  file read does. What the lock is held across always has a limit of the
+  file read does. An upload goes to the session it was judged in, and a
+  stream to the session it was asked of, or nowhere: if a stop and a resume
+  came while its agent was being opened, nothing is written or connected,
+  and the call is `broker_not_running` 409, `<name>'s session has ended`.
+  A file read, a logs read and a kill whose agent opens after a resume are
+  the resumed session's, as if asked then: they change nothing there (a
+  kill names a command id, never given out twice). Nor does a runner's late
+  word that it has no guest of the session the call was made in: the
+  resumed sandbox stays as it is. What the lock is held across always has a limit of the
   broker's or the runner's own (a create's boot and clone, a resume's boot);
   never a wait whose length the guest alone decides.
 
@@ -5170,7 +5178,13 @@ notice: `done` (action `cut_network` or `cut_grants`, `by: "control"`),
 the stop, the call is `502` and the guest may still hold the access,
 though its row is closed already. The sandbox's revoke is then owed: each
 sweep tries it again, by the same path, once its runner answers, until it
-is applied or the session ends. The audit has:
+is applied or the session ends. A session that ended owes nothing, though
+the sandbox is resumed before the next sweep: the resumed one begins closed,
+and no revoke is applied to it or recorded as its. A broker that starts keeps
+no note of what was owed, so it makes the revoke of every running revoked
+sandbox again, whichever session it runs: one that is closed already stays
+closed, and as after any revoke, one whose runner will not take the cut is
+stopped. The audit has:
 
 - a `profile` row with `reason: "revoke_failed"`: `session`, the profiles
   and hosts it was on (`from_profiles`, `from`, `from_allow`), `grants`,

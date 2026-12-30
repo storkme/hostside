@@ -417,11 +417,12 @@ async fn pass(app: &Arc<App>, now: i64) {
 /// failed since, once their runner answers. One whose runner the config no longer has is tried too: that fails, and its log
 /// line is how the operator learns of it.
 async fn revokes_owed(app: &Arc<App>, answered: &HashSet<String>) {
-    let mut owed: Vec<i64> = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
-    owed.retain(|id| {
-        app.row(*id).is_ok_and(|row| {
+    let mut owed: Vec<(i64, String)> = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+    owed.retain(|key| {
+        app.row(key.0).is_ok_and(|row| {
             let away = |r: &String| app.runners_map().contains_key(r) && !answered.contains(r);
-            row.status != "running" || !row.runner.as_ref().is_some_and(away)
+            // One whose session ended owes nothing, and goes whatever its runner says.
+            row.status != "running" || crate::control::owed_key(&row) != *key || !row.runner.as_ref().is_some_and(away)
         })
     });
     crate::control::revoke_owed(app, owed).await;

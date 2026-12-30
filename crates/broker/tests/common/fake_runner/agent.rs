@@ -760,11 +760,14 @@ fn cmd_kill(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::CmdKill)
         while matches!(std::io::Read::read(stream, &mut b), Ok(n) if n > 0) {}
         return;
     }
-    let _ = send_json(f, vm, stream, ty::OK, &Ok { running: Some(running), ..Default::default() });
-    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-    if g.silent_ready_after_kill {
-        g.silent_ready = true;
+    {
+        // Before the answer: a test looks at it as soon as the kill has returned.
+        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
+        if g.silent_ready_after_kill {
+            g.silent_ready = true;
+        }
     }
+    let _ = send_json(f, vm, stream, ty::OK, &Ok { running: Some(running), ..Default::default() });
 }
 
 fn cmd_forget(f: &FakeRef, vm: &str, stream: &mut UnixStream, req: proto::CmdForget) {

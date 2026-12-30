@@ -240,6 +240,11 @@ pub(crate) enum Owed {
     Names,
 }
 
+/// Where a revoke of `row` is owed in `App::revoke_owed`: its sandbox and its session.
+pub(crate) fn owed_key(row: &Row) -> (i64, String) {
+    (row.id, row.session_id.clone().unwrap_or_default())
+}
+
 /// How long the broker's start, or a sweep pass, waits for the revokes it applies again.
 const OWED_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -247,26 +252,27 @@ const OWED_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// sandbox marked revoked (HS-208). The mark is written before the runner is asked, so a
 /// broker that died between the two left the runner holding what the row says is gone.
 pub(crate) async fn revoke_at_start(app: &Arc<App>) -> rusqlite::Result<()> {
-    let ids: Vec<i64> = app
+    let owing: Vec<(i64, String)> = app
         .db()
         .conn
-        .prepare("SELECT id FROM sandboxes WHERE status = 'running' AND revoked = 1 ORDER BY id")?
-        .query_map([], |r| r.get(0))?
+        .prepare("SELECT id, session_id FROM sandboxes WHERE status = 'running' AND revoked = 1 ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?
         .collect::<Result<_, _>>()?;
-    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(ids.iter().map(|id| (*id, Owed::Again)));
-    revoke_owed(app, ids).await;
+    app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).extend(owing.iter().map(|k| (k.clone(), Owed::Again)));
+    revoke_owed(app, owing).await;
     Ok(())
 }
 
 /// Applies owed revokes, all at once, and waits [`OWED_WAIT`] for them at most: what is not
 /// done by then goes on by itself, each under its sandbox's lock, to the runner client's own
 /// limits. An operator's revoke that fails while the broker runs is owed the same way
-/// ([`revoke_running`]). An id leaves `App::revoke_owed` only once its revoke is applied (or its row owes
-/// none), so one that fails, or whose task ends any other way, is there for the next sweep.
-pub(crate) async fn revoke_owed(app: &Arc<App>, ids: Vec<i64>) {
+/// ([`revoke_running`]). A sandbox's session leaves `App::revoke_owed` only once its revoke is applied
+/// (or it owes none), so one that fails, or whose task ends any other way, is there for the next sweep.
+pub(crate) async fn revoke_owed(app: &Arc<App>, owing: Vec<(i64, String)>) {
     let mut calls = tokio::task::JoinSet::new();
-    for id in ids {
+    for key in owing {
         let app = app.clone();
+        let id = key.0;
         calls.spawn(async move {
             // An earlier try may still hold the sandbox: this one gives its turn up, and the
             // id stays owed.
@@ -274,11 +280,11 @@ pub(crate) async fn revoke_owed(app: &Arc<App>, ids: Vec<i64>) {
                 return;
             };
             // Applied by that earlier try, meanwhile.
-            if !app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
+            if !app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
                 return;
             }
-            if revoke_again(&app, id).await {
-                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            if revoke_again(&app, &key).await {
+                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
             }
         });
     }
@@ -296,21 +302,23 @@ pub(crate) async fn revoke_owed(app: &Arc<App>, ids: Vec<i64>) {
 }
 
 /// The revoke of one row once more, by the revoke's own running half; the caller holds the
-/// sandbox's lock. `false`: it is still owed. A row no longer running and revoked owes none.
-async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
-    let row = match app.row(id) {
+/// sandbox's lock. `false`: it is still owed. A row no longer running and revoked owes none, and
+/// nor does one that runs another session: a revoke is owed of the session it was asked of, whose
+/// end took what it held, and a session begun since began closed (the revoked state is the row's).
+async fn revoke_again(app: &Arc<App>, key: &(i64, String)) -> bool {
+    let row = match app.row(key.0) {
         Ok(row) => row,
         Err(e) => {
             warn!(code = e.code, error = %e.message, "a revoked sandbox's row was not read; its revoke is still owed");
             return false;
         }
     };
-    if row.status != "running" || !row.revoked {
+    if row.status != "running" || !row.revoked || owed_key(&row) != *key {
         return true;
     }
-    if app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&id) == Some(&Owed::Names) {
+    if app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(key) == Some(&Owed::Names) {
         // The cut stands; only the names are left.
-        return match app.db().set_own(id, &[]) {
+        return match app.db().set_own(row.id, &[]) {
             Ok(()) => true,
             Err(e) => {
                 warn!(client = %row.client, sandbox = %row.name, error = %e, "a revoked sandbox's own capability names were not cleared; they are still owed");
@@ -330,13 +338,15 @@ async fn revoke_again(app: &Arc<App>, id: i64) -> bool {
 /// The running half of a revoke. `retry`: the broker's own later try of one that is owed, whose
 /// failure is in the audit already and adds no row; an operator's failed revoke always has one.
 async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Response, BrokerError> {
-    let names_owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&row.id) == Some(&Owed::Names);
+    // What is owed of this session alone: an earlier session's revoke ended with it.
+    let key = owed_key(row);
+    let names_owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&Owed::Names);
     let cleared;
     let row = if names_owed {
         // An earlier revoke made its cut and said so, the names it took with it: they are cleared
         // before anything else, so that no row, notice or answer of this one has them again.
         app.db().set_own(row.id, &[])?;
-        app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).remove(&row.id);
+        app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         cleared = Row { own: None, ..row.clone() };
         &cleared
     } else {
@@ -400,7 +410,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
         // row grant nothing, and the sweep, that next revoke or the session's end clears them.
         let names_cleared = app.db().set_own(row.id, &[]);
         // A failure whose row was not stored is known by the owed revoke alone.
-        let failed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&row.id) == Some(&Owed::Failed);
+        let failed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&Owed::Failed);
         let mut recorded = true;
         let mut record = |kind, details| {
             if let Err(e) = App::audit_row(&app.db(), crate::now_ms(), &row.client, Some(&row.name), kind, None, details) {
@@ -422,11 +432,11 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
             // neither has the whole revoke again, and its record with it.
             let mut owed = app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner());
             if names_cleared.is_ok() {
-                owed.remove(&row.id);
+                owed.remove(&key);
             } else if recorded {
-                owed.insert(row.id, Owed::Names);
+                owed.insert(key.clone(), Owed::Names);
             } else {
-                owed.entry(row.id).or_insert(Owed::Again);
+                owed.entry(key.clone()).or_insert(Owed::Again);
             }
         }
         // After a failure the row is closed already: what it was on is in the failure's row, and
@@ -464,7 +474,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
                 audit_revoked(app, row);
             } else {
                 // Still owed, to the sweep: the guest may hold what the row says is gone (HS-294).
-                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id, Owed::Failed);
+                app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Owed::Failed);
                 if !(retry && failure.is_some()) {
                     app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(app, row));
                 }

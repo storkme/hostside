@@ -245,3 +245,29 @@ async fn an_audit_row_that_is_not_stored_does_not_hide_the_runner_s_error() {
     assert_eq!(by_control(&h, &name), [applied(&sid)]);
     assert!(h.notices("assistant").await.is_empty());
 }
+
+/// A revoke owed of a session that ended is owed of no other: a stop and a resume before the next
+/// sweep leave the resumed session, which began closed, with no revoke applied to it, and no row
+/// that says one was.
+#[tokio::test]
+async fn a_failed_revoke_is_not_applied_to_the_session_after_a_stop_and_a_resume() {
+    let h = started().await;
+    let name = granted(&h).await;
+    let sid = session(&h, &name);
+    refuse_all(&h);
+    assert_eq!(revoke(&h, &name).await.status, 502);
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.fail_grants = false;
+        f.fail_on = None;
+    }
+    assert_eq!(h.stop("assistant", &name).await.status, 200);
+    let r = h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), None).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_ne!(session(&h, &name), sid);
+    let rows = by_control(&h, &name);
+    let calls = h.reqs_to("PUT", "/grants").len();
+    h.sweep(0).await;
+    assert_eq!(by_control(&h, &name), rows, "a revoke recorded as the resumed session's");
+    assert_eq!(h.reqs_to("PUT", "/grants").len(), calls, "a revoke applied to the resumed session");
+}

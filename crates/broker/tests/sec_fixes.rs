@@ -373,6 +373,135 @@ async fn a_stop_does_not_wait_for_a_command_whose_agent_never_says_ready() {
     call.abort();
 }
 
+// ------------------------------------------------- other calls while the agent opens, SEC-STATE-01
+
+/// A call of the client's, asked for beside the test.
+fn beside(h: &Arc<H>, req: Req<'static>) -> tokio::task::JoinHandle<Resp> {
+    let h = h.clone();
+    tokio::spawn(async move { h.send("chatbot-a", &req).await })
+}
+
+/// A persistent sandbox, and a hold on the next open of its guest's agent before the guest is
+/// looked at, so that a stop and a resume can finish under it: the connection is then to the
+/// resumed guest, which has the same id.
+async fn held_open(h: &Arc<H>) -> (String, Hold) {
+    let name = h.create("chatbot-a", json!({"persistent": true, "timeout_ms": 60_000})).await;
+    let hold = Hold::new(format!("open {}", h.vm_id(&name)));
+    (name, hold)
+}
+
+/// The stop and the resume, under the hold, and the call let go.
+async fn stop_and_resume_under(h: &Arc<H>, name: &str, hold: &Hold) {
+    hold.reached.notified().await;
+    h.stop("chatbot-a", name).await;
+    resume(h, name).await;
+    hold.open.notify_one();
+}
+
+fn leaked(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// An upload judged and tainted under one session writes nothing into the next: it is refused as
+/// a call whose session ended, and audited as a refusal.
+#[tokio::test]
+async fn an_upload_whose_agent_opens_after_a_resume_writes_nothing_into_the_new_session() {
+    let h = Arc::new(start().await);
+    let (name, hold) = held_open(&h).await;
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    let path = leaked(sb(&name, "/files"));
+    let call = beside(&h, Req::new("PUT", path).gzip(targz(&[("a.txt", b"hello")])));
+    stop_and_resume_under(&h, &name, &hold).await;
+    let r = call.await.unwrap();
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.frames_to("files_put").len(), 0, "written into the resumed guest");
+    let rows: Vec<Value> = audit_of(&h, audit::kind::FILES_PUT).into_iter().map(|r| r.1).collect();
+    assert_eq!(rows, [json!({"refused": "broker_not_running"})], "audited as an upload");
+}
+
+/// An open that fails after the resume says nothing of the new session either: the runner's
+/// `not_found` does not make the resumed sandbox `gone`.
+#[tokio::test]
+async fn an_upload_whose_open_fails_after_a_resume_leaves_the_new_session_be() {
+    let h = Arc::new(start().await);
+    let (name, hold) = held_open(&h).await;
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    let call = beside(&h, Req::new("PUT", leaked(sb(&name, "/files"))).gzip(targz(&[("a.txt", b"hello")])));
+    hold.reached.notified().await;
+    h.stop("chatbot-a", &name).await;
+    resume(&h, &name).await;
+    h.fake.lock().unwrap().fail_next = Some((404, json!({"error": {"code": "not_found", "message": "x"}})));
+    hold.open.notify_one();
+    let r = call.await.unwrap();
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.status_of(&name), "running");
+}
+
+/// The same for a stream: no connection is made into the resumed guest.
+#[tokio::test]
+async fn a_stream_whose_agent_opens_after_a_resume_connects_nothing_in_the_new_session() {
+    let h = Arc::new(start().await);
+    let (name, hold) = held_open(&h).await;
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    let mut req = Req::new("POST", leaked(sb(&name, "/stream?port=8080")));
+    req.headers.push(("connection", "upgrade".into()));
+    req.headers.push(("upgrade", "hostside-stream".into()));
+    let call = beside(&h, req);
+    stop_and_resume_under(&h, &name, &hold).await;
+    let r = call.await.unwrap();
+    assert_eq!((r.status, r.code().as_str()), (409, "broker_not_running"), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(h.frames_to("connect").len(), 0, "connected in the resumed guest");
+    let rows: Vec<Value> = audit_of(&h, audit::kind::STREAM).into_iter().map(|r| r.1).collect();
+    assert_eq!(rows, [json!({"refused": "broker_not_running"})], "audited as a stream");
+}
+
+/// A file read only reads: one that lands in the resumed guest answers the file as the sandbox
+/// has it then, and its audit row is written then, after the resume's. Shown, not refused.
+#[tokio::test]
+async fn a_download_whose_agent_opens_after_a_resume_reads_the_new_session_s_file() {
+    let h = Arc::new(start().await);
+    let (name, hold) = held_open(&h).await;
+    let r = h.send("chatbot-a", &Req::new("PUT", &sb(&name, "/files")).gzip(targz(&[("a.txt", b"hello")]))).await;
+    assert_eq!(r.status, 204);
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    let call = beside(&h, Req::new("GET", leaked(sb(&name, "/files?path=a.txt"))));
+    stop_and_resume_under(&h, &name, &hold).await;
+    let r = call.await.unwrap();
+    assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]));
+    let kinds: Vec<String> = {
+        let db = h.db();
+        let mut st = db.prepare("SELECT kind FROM audit WHERE sandbox = ?1 ORDER BY id").unwrap();
+        st.query_map([&name], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let at = |k: &str| kinds.iter().rposition(|x| x == k).unwrap();
+    assert!(at(audit::kind::RESUME) < at(audit::kind::FILES_GET), "{kinds:?}");
+}
+
+/// A kill names a command id, which is never given out twice: one that lands in the resumed guest
+/// finds no such command there, and touches none of the new session's. Shown, not refused.
+#[tokio::test]
+async fn a_kill_whose_agent_opens_after_a_resume_touches_none_of_the_new_session_s_commands() {
+    let h = Arc::new(start().await);
+    let (name, hold) = held_open(&h).await;
+    let forever = json!({"command": "sleep", "args": ["infinity"], "detach": true});
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(forever.clone())).await;
+    assert_eq!(r.json()["id"], "c-1");
+    h.fake.lock().unwrap().holds.push(hold.clone());
+    let call = beside(&h, Req::new("POST", leaked(sb(&name, "/commands/c-1/kill"))).json(&json!({"signal": 9})));
+    hold.reached.notified().await;
+    h.stop("chatbot-a", &name).await;
+    resume(&h, &name).await;
+    let r = h.call("chatbot-a", "POST", &sb(&name, "/commands"), Some(forever)).await;
+    assert_eq!(r.json()["id"], "c-2");
+    hold.open.notify_one();
+    let r = call.await.unwrap();
+    assert_eq!(r.status, 204, "{}", String::from_utf8_lossy(&r.body));
+    let kills: Vec<Value> = h.frames_to("cmd_kill").into_iter().map(|f| f.body["id"].clone()).collect();
+    assert_eq!(kills, [json!("c-1")]);
+    let st = h.call("chatbot-a", "GET", &sb(&name, "/commands/c-2"), None).await;
+    assert_eq!(st.json()["status"], "running");
+}
+
 // ------------------------------------------------------------------ HS-97, SEC-STATE-03
 
 /// A control stop of a persistent sandbox whose guest halted before the sweep saw it: the

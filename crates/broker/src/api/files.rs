@@ -1,6 +1,7 @@
 //! Files into a running session and out of it.
 
-use super::{audit, body_bytes, locked, open_agent, raw_stream, session, under_sb_dir, unless_gone, Ctx, InUse, Meta, Query};
+use super::command::runs_in;
+use super::{audit, body_bytes, locked, on_guest, open_agent, open_agent_raw, raw_stream, session, under_sb_dir, unless_gone, Ctx, InUse, Meta, Query};
 use crate::audit::kind;
 use crate::config::Profile;
 use crate::db::Row;
@@ -68,9 +69,9 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
     // on it, and an upload whose guest is taken away meanwhile fails as any call on a
     // guest that went. (A sandbox that is not allow-all here cannot become it: no
     // switch widens to allow-all, `profiles::check_switch`.)
-    let row = {
+    let (row, sid) = {
         let (_held, row) = locked(ctx, &row).await?;
-        session(&row)?;
+        let sid = session(&row)?;
         if crate::net_grants::now(&app.cfg, &row).union == Profile::AllowAll {
             return Err(BrokerError::refused(
                 "files can't be written while the network is allow-all",
@@ -92,7 +93,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
                 app.tainted_open(&ctx.client, &row.name, &whole.list, &whole.names, how);
             }
         }
-        row
+        (row, sid)
     };
     // In use while the client has it, as a file read is: the sandbox is not idle.
     let _in_use = InUse::begin(app, row.id);
@@ -102,7 +103,15 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
         size: Some(data.len() as u64),
     };
     let r = meta.timings.timed("files", async {
-        let mut ag = open_agent(app, &row).await?;
+        // The guest's id is kept by a resume, so the agent may be opened in a later session than
+        // the one judged above: nothing is written unless the sandbox runs that session still once
+        // the connection is made, which is to the guest that ran then (SEC-STATE-01). Whatever the
+        // open came to, a later session's is not this upload's.
+        let opened = open_agent_raw(app, &row).await;
+        if !runs_in(&app.db(), row.id, &sid)? {
+            return Err(BrokerError::not_running(&row));
+        }
+        let mut ag = opened.map_err(|e| on_guest(app, e, &row, "an agent call"))?;
         // The sends and the `ok` under one end: a guest that stops reading holds the
         // request no longer than one that stops answering.
         crate::agent::within(crate::agent::UPLOAD_TIMEOUT, "an upload", async {
@@ -153,6 +162,9 @@ pub(super) async fn get(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query) -> Resu
     let row2 = row.clone();
     let path = full.clone();
     let opened = async move {
+        // Opened by the guest's id, which a resume keeps: a read whose agent opens after a resume
+        // reads the file as the resumed session has it, as a read asked for then would, and its
+        // audit row is written then. It only reads, so it is not held to the session.
         let mut ag = open_agent(&app2, &row2).await?;
         let get = proto::FilesGet { path: full };
         ag.send_json(ty::FILES_GET, &get).await.map_err(|e| agent::map_refusal(e, "a download"))?;

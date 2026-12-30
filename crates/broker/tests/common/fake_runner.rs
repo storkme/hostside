@@ -490,7 +490,7 @@ pub struct Fake {
     pub kill_ignored: bool,
     /// Set: after `exec` sends `started`, flip `silent_ready = true` so subsequent agent opens stall.
     pub silent_ready_after_started: bool,
-    /// Set: after `cmd_kill` answers `ok`, flip `silent_ready = true` so `kill_sent`'s `wait` open stalls.
+    /// Set: just before `cmd_kill` answers `ok`, flip `silent_ready = true` so `kill_sent`'s `wait` open stalls.
     pub silent_ready_after_kill: bool,
     /// Set: in `follow(with_output = true)`, emit each log record separately with this delay (ms) between them.
     pub follow_frame_delay_ms: u64,

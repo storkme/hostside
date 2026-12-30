@@ -1637,12 +1637,14 @@ impl Db {
     /// (`boot_asked_ms`, HS-251), so that its end is recorded, once, should the guest be found
     /// again (HS-320). A row that was stopped has no such mark, its last session's end recorded at
     /// the stop. The mark's time is before any boot's: whatever the guest ran last is that session.
-    pub fn mark_gone(&self, id: i64) -> rusqlite::Result<(usize, usize)> {
+    /// A row of another session than `sid` (resumed, or being resumed, since the runner was asked)
+    /// is left be.
+    pub fn mark_gone(&self, id: i64, sid: Option<&str>) -> rusqlite::Result<(usize, usize)> {
         let held = self.env_held(id);
         let tx = self.conn.unchecked_transaction()?;
-        let ran = self.conn.execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL, boot_asked_ms = 1 WHERE id = ?1 AND status = 'running'", params![id])?;
+        let ran = self.conn.execute("UPDATE sandboxes SET status = 'gone', env = NULL, network = NULL, boot_asked_ms = 1 WHERE id = ?1 AND status = 'running' AND session_id IS ?2", params![id, sid])?;
         let marked = if ran == 1 { 0 } else {
-            self.conn.execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL WHERE id = ?1 AND {LIVE}"), params![id])?
+            self.conn.execute(&format!("UPDATE sandboxes SET status = 'gone', env = NULL WHERE id = ?1 AND {LIVE} AND session_id IS ?2"), params![id, sid])?
         };
         if ran + marked > 0 { self.forget_own_if_revoked(id)?; }
         tx.commit()?;
@@ -2402,6 +2404,29 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A runner's word that it has no such guest, heard late, is of the session it was asked in: a
+    /// row of a later one, booting or running, stays as it is.
+    #[test]
+    fn a_late_not_found_leaves_a_later_session_be() {
+        let dir = std::env::temp_dir().join(format!("sbx-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
+        let db = Db::open(&path).unwrap();
+        let r = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
+        db.conn.execute("UPDATE sandboxes SET status = 'running', session_id = 's-9' WHERE id = ?1", params![r.id]).unwrap();
+        for status in ["stopped", "running"] {
+            db.set_status(r.id, status).unwrap();
+            for seen in [Some("s-8"), None] {
+                assert_eq!(db.mark_gone(r.id, seen).unwrap(), (0, 0), "{status}");
+            }
+            assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().status, status);
+        }
+        assert_eq!(db.mark_gone(r.id, Some("s-9")).unwrap(), (1, 0));
+        assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().status, "gone");
+    }
+
     /// A stopped row keeps why, in the write that stops it, once per session: a second
     /// `mark_stopped` of the same session writes nothing, not the word either. It stays across an
     /// open, goes when the row runs again, and a `gone` row that comes back `stopped` keeps it.
@@ -2421,7 +2446,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let db = Db::open(&path).unwrap();
         assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("crash"), "across an open");
         // Gone and back: the word stays, as the row does.
-        assert_eq!(db.mark_gone(r.id).unwrap(), (0, 1));
+        assert_eq!(db.mark_gone(r.id, r.session_id.as_deref()).unwrap(), (0, 1));
         assert!(db.come_back(r.id, None).unwrap().is_empty());
         assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("crash"));
         // A stray's end is the row's last session: the row says so, stopped or gone.

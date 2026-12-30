@@ -29,6 +29,9 @@ pub(super) async fn kill(ctx: &Ctx, meta: &mut Meta, row: Row, cid: String, body
     }
     let r = meta.timings.timed("exec", async {
         let opened = crate::agent::within(crate::agent::ANSWER_TIMEOUT, "a kill", async {
+            // Opened by the guest's id, which a resume keeps, so it may reach a later session's
+            // agent: the kill names a command id, never given out twice, so that agent has no
+            // such command and nothing of its session is touched.
             let mut ag = open_agent_raw(app, &row).await?;
             let k = proto::CmdKill { id: cid.clone(), signal: name };
             ag.send_json(ty::CMD_KILL, &k).await?;

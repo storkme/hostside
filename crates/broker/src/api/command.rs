@@ -208,7 +208,7 @@ async fn turn_in(app: &App, id: i64, sid: &str) -> Result<Option<OwnedMutexGuard
     Ok(runs_in(&app.db(), id, sid)?.then_some(held))
 }
 
-fn runs_in(db: &Db, id: i64, sid: &str) -> rusqlite::Result<bool> {
+pub(super) fn runs_in(db: &Db, id: i64, sid: &str) -> rusqlite::Result<bool> {
     let now = db.one("id = ?1", rusqlite::params![id])?;
     Ok(now.is_some_and(|r| r.status == "running" && r.session_id.as_deref() == Some(sid)))
 }
@@ -559,6 +559,9 @@ pub(super) async fn logs(
     let app2 = app.clone();
     let row2 = row.clone();
     let opened = async move {
+        // Opened by the guest's id, which a resume keeps. A command's log is on the disk, which
+        // the resumed guest has too; the daemon's is whichever boot runs, as for a read asked for
+        // then. It only reads, so it is not held to the session.
         let mut ag = open_agent_raw(&app2, &row2).await?;
         let attached: proto::Attached = ag.roundtrip(ty::ATTACH, &attach, ty::ATTACHED).await?;
         Ok::<_, AgentError>((ag, attached))

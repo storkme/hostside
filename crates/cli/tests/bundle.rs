@@ -940,8 +940,11 @@ async fn import_helper_failure_marker_mismatch_and_failed_delete() {
         let listener = UnixListener::bind(&host_sock).unwrap();
         fake.lock().unwrap().unix_targets.insert(guest_sock, host_sock);
         tokio::task::spawn_blocking(move || {
-            let _ = listener.accept();
-            std::thread::sleep(Duration::from_millis(50));
+            // Until the client has found the change and hung up: a helper that ends before that is
+            // what the client would report.
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let _ = s.read_to_end(&mut Vec::new());
             finish_cmd(&fake, &vm_id, &cid, None, Some("aborted\n"), 1);
         })
         .await

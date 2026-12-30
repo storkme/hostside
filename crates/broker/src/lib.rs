@@ -158,8 +158,9 @@ pub struct App {
     plain_kills: Mutex<HashMap<(i64, String), agent::WeakPlainKill>>,
     /// The commands whose start is under way, by sandbox and id ([`StartUnderWay`]).
     starting: Mutex<HashSet<(i64, String)>>,
-    /// Rows whose revoke is still owed, each until it is applied, the sweep retrying what is left.
-    revoke_owed: Mutex<HashMap<i64, control::Owed>>,
+    /// Rows whose revoke is still owed, by sandbox and session, each until it is applied, the sweep
+    /// retrying what is left. A session that ends owes nothing more.
+    revoke_owed: Mutex<HashMap<(i64, String), control::Owed>>,
     /// The creates in flight (a `starting` row whose guest the runner is being asked for), by
     /// row: [`Creating`] holds a place from `insert_starting` until the row is promoted or
     /// failed, and the sweep never fails such a row as stale or deletes its guest (HS-224).
@@ -1753,7 +1754,7 @@ impl App {
         // UPDATE that finds the row `running` counts, once. That session
         // ended without counts: an earlier one's are not kept for it
         // (SPEC.md, *The network counts*).
-        let marked = self.db().mark_gone(row.id);
+        let marked = self.db().mark_gone(row.id, row.session_id.as_deref());
         let (ran, other) = match marked {
             Ok(m) => m,
             Err(e) => {

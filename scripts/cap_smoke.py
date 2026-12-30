@@ -745,6 +745,34 @@ def smoke_peak_memory(sock_path):
             call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
 
 
+def smoke_clock(sock_path):
+    """Phase 1k: a real guest's clock is the host's from its first command (HS-357)."""
+    print(f"\n=== Phase 1k: the guest's clock ({sock_path}) ===", flush=True)
+    # KVM's clock against the guest's, in the guest: the window of a call through the broker is wider than what is checked.
+    read = """import os, time
+fd = os.open("/dev/ptp0", os.O_RDONLY)
+def look():
+    a = time.time_ns(); h = time.clock_gettime_ns((~fd << 3) | 3); b = time.time_ns()
+    return b - a, h - (a + b) // 2
+print(open("/sys/class/ptp/ptp0/clock_name").read().strip(), min(look() for _ in range(9))[1] // 1000, sep=",")"""
+    name = None
+    try:
+        t0 = time.time()
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-clock", "vcpus": 1, "mem_mib": 256, "timeout_ms": 180000})
+        name = sb.get("name") if isinstance(sb, dict) else None
+        if not check("clock: create", st == 201 and name is not None, f"HTTP {st} {sb if st != 201 else ''}"):
+            return
+        st, out, err, _ = run_cmd(sock_path, name, f"python3 -c '{read}'", sudo=True)
+        said, _, us = out.partition(",")
+        off = int(us) if re.fullmatch(r"-?\d+", us) else None
+        check("clock: the guest's is within 5 ms of KVM's", st == 200 and said == "KVM virtual PTP" and off is not None and abs(off) < 5000, f"{off} us, out={out!r} err={err!r}")
+        st, out, err, _ = run_cmd(sock_path, name, "date +%s")
+        check("clock: and it is this host's time", st == 200 and out.isdigit() and int(t0) <= int(out) <= time.time() + 1, f"out={out!r} err={err!r}")
+    finally:
+        if name:
+            call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+
+
 def smoke_disk_limits(sock_path, broker_state, runner_config, runner_sock):
     """Phase 1h: the jailer's file limit and a stopped disk grown outside the runner (HS-210)."""
     print(f"\n=== Phase 1h: disk limits (HS-210) ({sock_path}) ===", flush=True)
@@ -7671,6 +7699,7 @@ def main():
 
     smoke_no_caps_and_stream(args.sock)
     smoke_peak_memory(args.sock)
+    smoke_clock(args.sock)
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
     smoke_recursive_chmod_of_work(args.sock)

@@ -277,6 +277,31 @@ on 2026-12-13 (1 vCPU, 512 MiB): kernel to init 0.18 s (one boot, from the guest
 holds that line). A resume through the broker, request to answer, took 1.32 s before the two, about 0.9 s with the
 `i8042.*` words and 0.36 s with both (medians of ten, each step timed in turns against the one before it).
 
+### The clock
+
+The guest's kernel takes the time at the boot and then counts by itself. The
+host goes on correcting its own clock (NTP), and those corrections do not
+reach the guest: on one machine a guest gained 1.7 s a day on its host. So
+the agent (`crates/agent/src/clock.rs`) keeps the guest's clock to the
+host's, which it reads from KVM's PTP clock (`/dev/ptp0`, a hypercall): no
+network, no word from the runner.
+
+- At the boot, before any command runs, a clock 1 ms off or more is set.
+- Then a thread looks every 60 s. Less than 500 ms off is slewed, by at most
+  0.5 ms a second, so no program sees the time jump or go back. From 500 ms
+  on (the host slept, or its clock was set) the clock is set at once, which
+  can be backwards.
+- **A clock set inside is left alone.** The guest's root may set it (`date
+  -s`); a move of 100 ms or more that the agent did not make is seen at the
+  next look, and the agent does not touch the clock again until the next
+  boot.
+- Without that PTP clock (a guest on a Mac, whose runner sets the clock after
+  the Mac slept; a host whose KVM does not offer it) the console says so
+  once, and the clock is as the kernel keeps it. Nothing here can stop the
+  agent.
+
+The host's clock is taken as right: a guest follows a host that is wrong.
+
 ### A kept file cache
 
 With `hostside.cache_keep_mib=N`, a thread of the agent's own

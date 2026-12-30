@@ -7,4 +7,5 @@
 # 465: and, killed outright itself, through a guard that holds the pidfd of the VM (`pidfd_open`, `pidfd_send_signal`).
 # 467: every child of the runner sets its own `oom_score_adj` to 0 before its exec (`reset_oom_score_adj`), cp's `pre_exec` too.
 # 469: the runner ignores SIGHUP from its first line until it catches it (`signal`), and `hostside-runner --reload` sends it (`kill`).
-469
+# 470: the guest agent slews the guest's clock to the host's (`adjtimex`).
+470

@@ -10,6 +10,7 @@ mod bridge;
 mod cache;
 mod cap;
 mod cmdline;
+mod clock;
 mod cmd;
 mod cmdlog;
 mod conn;

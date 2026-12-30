@@ -180,6 +180,8 @@ pub fn boot() -> ! {
     lo_up();
     set_hostname();
     log!("root ready");
+    // Before anything reads the time that a command will compare its own with.
+    crate::clock::start();
 
     // 6. The bridge, the reaper, the optional boot daemon, the listener; the
     //    detached commands the last boot left, read into the agent's table;

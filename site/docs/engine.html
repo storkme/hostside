@@ -311,6 +311,28 @@ slow end); Firecracker RSS at <code>ready</code> 74 MB; <code>halt</code> to the
 on 2026-12-13 (1 vCPU, 512 MiB): kernel to init 0.18 s (one boot, from the guest's <code>dmesg</code>; the console no longer
 holds that line). A resume through the broker, request to answer, took 1.32 s before the two, about 0.9 s with the
 <code>i8042.*</code> words and 0.36 s with both (medians of ten, each step timed in turns against the one before it).</p>
+<h3 id="the-clock">The clock</h3>
+<p>The guest's kernel takes the time at the boot and then counts by itself. The
+host goes on correcting its own clock (NTP), and those corrections do not
+reach the guest: on one machine a guest gained 1.7 s a day on its host. So
+the agent (<code>crates/agent/src/clock.rs</code>) keeps the guest's clock to the
+host's, which it reads from KVM's PTP clock (<code>/dev/ptp0</code>, a hypercall): no
+network, no word from the runner.</p>
+<ul>
+<li>At the boot, before any command runs, a clock 1 ms off or more is set.</li>
+<li>Then a thread looks every 60 s. Less than 500 ms off is slewed, by at most
+0.5 ms a second, so no program sees the time jump or go back. From 500 ms
+on (the host slept, or its clock was set) the clock is set at once, which
+can be backwards.</li>
+<li><strong>A clock set inside is left alone.</strong> The guest's root may set it (<code>date -s</code>); a move of 100 ms or more that the agent did not make is seen at the
+next look, and the agent does not touch the clock again until the next
+boot.</li>
+<li>Without that PTP clock (a guest on a Mac, whose runner sets the clock after
+the Mac slept; a host whose KVM does not offer it) the console says so
+once, and the clock is as the kernel keeps it. Nothing here can stop the
+agent.</li>
+</ul>
+<p>The host's clock is taken as right: a guest follows a host that is wrong.</p>
 <h3 id="a-kept-file-cache">A kept file cache</h3>
 <p>With <code>hostside.cache_keep_mib=N</code>, a thread of the agent's own
 (<code>crates/agent/src/cache.rs</code>) keeps the guest's file cache near N MiB. The
@@ -910,6 +932,7 @@ guest since 2026-11-29.</em></p>
 <li class="toc-2"><a href="#what-it-is">What it is</a></li>
 <li class="toc-2"><a href="#the-image">The image</a></li>
 <li class="toc-2"><a href="#the-boot">The boot</a></li>
+<li class="toc-3"><a href="#the-clock">The clock</a></li>
 <li class="toc-3"><a href="#a-kept-file-cache">A kept file cache</a></li>
 <li class="toc-2"><a href="#the-protocol">The protocol</a></li>
 <li class="toc-3"><a href="#exec">exec</a></li>

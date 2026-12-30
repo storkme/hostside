@@ -257,7 +257,10 @@ pub struct Row {
     pub net_since: Option<i64>,
     /// The limit, in seconds, the last warning was given under; 0 for none.
     pub net_warned: i64,
-    pub delete_warned: bool,
+    /// The time (unix s) the warning of its deletion for its unused time gave; 0 while no
+    /// warning stands. A 1 written by an older broker, which stored only that it warned, is a
+    /// time long past: warned, and judged by the limit alone.
+    pub delete_warned: i64,
     pub reminded: i64,
     pub snapshot_size: Option<i64>,
     pub snapshot_expires: Option<i64>,
@@ -1215,10 +1218,11 @@ impl Db {
 
     /// A resume's guest runs, booted or running already: the row says so, and a boot's mark is
     /// settled (HS-251). Its caller's transaction holds the names and grants too (HS-206). The row
-    /// is not stopped, so it has no word for why ([`Row::stopped_reason`]).
+    /// is not stopped, so it has no word for why ([`Row::stopped_reason`]). A resume is a use, so it
+    /// takes back a warning of the sandbox's deletion, one given while it waited for room included.
     pub fn resumed(&self, id: i64, r: &Resumed) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3,
+            "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3, delete_warned = 0,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
              timeout_ms = COALESCE(?12, timeout_ms), task = COALESCE(?13, task), boot_asked_ms = NULL, stopped_reason = NULL WHERE id = ?9",
             params![r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked, r.timeout_ms, r.task],
@@ -1308,22 +1312,28 @@ impl Db {
         Ok(())
     }
 
-    /// The client was warned that its sandbox will be deleted.
-    pub fn delete_warned(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE sandboxes SET delete_warned = 1 WHERE id = ?1", params![id])?;
-        Ok(())
+    /// The client is to be warned that its sandbox will be deleted, at `until` (unix s), as judged
+    /// on a row last used at `last_used`. `false`, and nothing written, for one used, warned, held
+    /// or protected since, or no longer kept: a use takes no turn, so it can come in between.
+    pub fn delete_warned(&self, id: i64, until: i64, last_used: i64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sandboxes SET delete_warned = ?1
+             WHERE id = ?2 AND last_used = ?3 AND delete_warned = 0 AND held = 0 AND protected = 0 AND status IN ('running', 'stopped')",
+            params![until, id, last_used],
+        )?;
+        Ok(n == 1)
     }
 
-    /// As [`Db::delete_warned`], and neither of the sandbox's limits falls before `floor` (unix
-    /// s): its last use is moved for `unused_secs` (0: no such limit), and a stopped one's expiry.
-    pub fn delete_warned_until(&self, id: i64, floor: i64, unused_secs: i64) -> rusqlite::Result<()> {
+    /// A warning that the sandbox is not deleted before `floor` (unix s), nor before what a
+    /// warning standing already gave: its unused time ends then at the earliest, and so does a
+    /// stopped one's kept workspace.
+    pub fn delete_warned_until(&self, id: i64, floor: i64) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE sandboxes SET delete_warned = 1,
-                    last_used = CASE WHEN ?2 > 0 AND last_used + ?2 < ?1 THEN ?1 - ?2 ELSE last_used END,
-                    snapshot_expires = CASE WHEN status = 'stopped' AND snapshot_expires > 0 AND snapshot_expires < ?1 * 1000
-                                            THEN ?1 * 1000 ELSE snapshot_expires END
-             WHERE id = ?3",
-            params![floor, unused_secs, id],
+            "UPDATE sandboxes SET delete_warned = MAX(delete_warned, ?1),
+                    snapshot_expires = CASE WHEN status = 'stopped' AND snapshot_expires > 0 AND snapshot_expires < ?3
+                                            THEN ?3 ELSE snapshot_expires END
+             WHERE id = ?2",
+            params![floor, id, floor.saturating_mul(1000)],
         )?;
         Ok(())
     }
@@ -2573,13 +2583,17 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(db.touch_session(id, "s-1", 6).unwrap());
         assert_eq!(seen(&db, "a session's touch"), [NORMAL]);
         // One that takes back a warning of the sandbox's deletion is waited for; the next is not.
-        db.delete_warned(id).unwrap();
+        assert!(!db.delete_warned(id, 100, 5).unwrap(), "judged on a row used since");
+        seen(&db, "a warning not taken");
+        assert!(db.delete_warned(id, 100, 6).unwrap());
         assert_eq!(seen(&db, "a warning"), [FULL]);
+        assert!(!db.delete_warned(id, 200, 6).unwrap(), "warned already");
+        seen(&db, "a warning given twice");
         db.touch(id, 7).unwrap();
         assert_eq!(seen(&db, "a warned row's touch"), [FULL]);
         db.touch(id, 8).unwrap();
         assert_eq!(seen(&db, "the touch after it"), [NORMAL]);
-        db.delete_warned(id).unwrap();
+        assert!(db.delete_warned(id, 100, 8).unwrap());
         seen(&db, "a second warning");
         assert!(db.touch_session(id, "s-1", 9).unwrap());
         assert_eq!(seen(&db, "a warned row's session's touch"), [FULL]);

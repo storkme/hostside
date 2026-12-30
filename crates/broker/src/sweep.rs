@@ -1353,27 +1353,42 @@ fn evictable(app: &App, client: &str) -> bool {
     app.cfg.clients.get(client).is_none_or(|a| a.evictable)
 }
 
-/// When a persistent sandbox is deleted: unused for its effective
-/// `persistent_unused_secs` (`eff_unused`; 0 disables idle time alone), or,
-/// while it is stopped, at its kept
-/// workspace's expiry (the stop's time plus the create's
-/// `snapshot_expiry_ms`, moved at every stop), whichever comes first. Unix
-/// seconds. `None`: no time limit applies, so nothing ever deletes it for
-/// time; a protected sandbox is always so.
-pub(crate) fn delete_due(app: &App, row: &Row) -> Option<i64> {
-    // A protected sandbox is never deleted for time: its client chose to keep it as it is.
+/// The time limits of a persistent sandbox, as configured, in unix seconds: the end of its
+/// unused time (`last_used` plus its effective `persistent_unused_secs`, `eff_unused`; 0
+/// disables idle time alone), and, while it is stopped, its kept workspace's expiry (the stop's
+/// time plus the create's `snapshot_expiry_ms`, moved at every stop). Neither for a protected
+/// sandbox: its client chose to keep it as it is.
+pub(crate) fn limits(app: &App, row: &Row) -> (Option<i64>, Option<i64>) {
     if row.protected {
-        return None;
+        return (None, None);
     }
     let eff = eff_unused(app, row);
-    let unused_due = (eff > 0).then(|| row.last_used + eff);
-    let snap_due = match (row.status.as_str(), row.snapshot_expires) {
+    let unused = (eff > 0).then(|| row.last_used + eff);
+    let snap = match (row.status.as_str(), row.snapshot_expires) {
         ("stopped", Some(ms)) if ms > 0 => Some(ms.div_euclid(1000)),
         _ => None,
     };
+    (unused, snap)
+}
+
+/// When a persistent sandbox is deleted, judged at `now` (unix s): the earlier of its two
+/// `limits`. Its kept workspace's expiry is its client's own choice and counts as it is. The end
+/// of its unused time is the operator's, and counts only once its client was warned of it: not
+/// before the time the warning gave (`delete_warned`), and, while none stands, not before the
+/// time a warning given now would give (`persistent_warn_secs` from now). With no warning
+/// period (`persistent_warn_secs` 0) and no warning standing, it is the end of its unused time
+/// itself. `None`: no time limit applies, so nothing ever deletes it for time.
+pub(crate) fn delete_due(app: &App, row: &Row, now: i64) -> Option<i64> {
+    let (unused, snap) = limits(app, row);
+    let warn = app.cfg.sweep.persistent_warn_secs;
+    let unused = unused.map(|end| match row.delete_warned {
+        0 if warn > 0 => end.max(now.saturating_add(warn)),
+        0 => end,
+        given => end.max(given),
+    });
     // The earlier of the two; `None` only when neither limit applies
     // (`Option::min` alone would answer `None` when just one is `None`).
-    [unused_due, snap_due].into_iter().flatten().min()
+    [unused, snap].into_iter().flatten().min()
 }
 
 /// The time limits of the kept sandboxes, their warnings and the daily reminder. One this pass
@@ -1388,15 +1403,16 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
     );
     for row in kept {
         let unused = now - row.last_used;
-        let due = delete_due(app, &row);
         if row.held {
             // An operator's stop holds it: no time limit deletes it, and no
             // warning of a deletion that will not come is sent.
-            if due.is_some_and(|due| now >= due) {
+            let (unused_end, snap) = limits(app, &row);
+            if [unused_end, snap].into_iter().flatten().min().is_some_and(|end| now >= end) {
                 info!(client = %row.client, sandbox = %row.name, "sweep: held by an operator, so past its time limit it is kept");
             }
             continue;
         }
+        let due = delete_due(app, &row, now);
         if due.is_some_and(|due| now >= due) && !returned.contains(&row.id) {
             // Only if it is still due once any call on it has finished.
             let Some((_held, row)) = hold(app, &row).await else {
@@ -1406,7 +1422,7 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
             let kept = matches!(row.status.as_str(), "running" | "stopped");
             if kept
                 && !row.held
-                && delete_due(app, &row).is_some_and(|due| now >= due)
+                && delete_due(app, &row, now).is_some_and(|due| now >= due)
                 && app.delete_row(&row, end::DELETE).await.is_ok()
             {
                 act(app, "persistent_delete");
@@ -1419,16 +1435,25 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
         if let Some(due) = due {
             // Judged under the lock, on the row as it is then: a protect, a hold or a use since
             // the list moves or removes the deletion this warns of.
-            if now >= due - s.persistent_warn_secs && !row.delete_warned {
+            if s.persistent_warn_secs > 0 && now >= due - s.persistent_warn_secs && row.delete_warned == 0 {
                 if let Some((_held, fresh)) = hold(app, &row).await {
-                    let fresh_due = (matches!(fresh.status.as_str(), "running" | "stopped") && !fresh.held && !fresh.delete_warned)
-                        .then(|| delete_due(app, &fresh))
+                    let fresh_due = (matches!(fresh.status.as_str(), "running" | "stopped") && !fresh.held && fresh.delete_warned == 0)
+                        .then(|| delete_due(app, &fresh, now))
                         .flatten();
                     if let Some(due) = fresh_due.filter(|due| now >= due - s.persistent_warn_secs) {
-                        log_failed(app.db().delete_warned(row.id));
-                        let in_min = (due - now + 59) / 60;
-                        let body = json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min});
-                        app.notice(&row.client, body);
+                        // The time the warning gives is the row's first: a warning not recorded
+                        // is not given, and the sandbox is not deleted for its unused time until
+                        // a later pass has recorded and given one.
+                        let written = app.db().delete_warned(row.id, due, fresh.last_used);
+                        match written {
+                            Ok(true) => {
+                                let in_min = (due - now).saturating_add(59) / 60;
+                                let body = json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min});
+                                app.notice(&row.client, body);
+                            }
+                            Ok(false) => {} // used since it was read: the next pass judges it again
+                            Err(e) => error!(client = %row.client, sandbox = %row.name, error = %e, "sweep: a deletion's warning was not recorded; not given, and the next pass tries again"),
+                        }
                     }
                 }
             }

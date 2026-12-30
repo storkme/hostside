@@ -274,6 +274,8 @@ async fn the_unused_days_never_delete_a_protected_sandbox() {
     // Once unprotected it is as any: unused, then deleted.
     protect(&h, "chatbot-b", &tpl, false).await;
     h.sweep(16 * DAY).await;
+    assert_eq!(h.status_of(&tpl), "stopped", "warned first");
+    h.sweep(17 * DAY + SLACK).await;
     assert_eq!(h.status_of(&tpl), "deleted");
 }
 
@@ -427,6 +429,8 @@ async fn no_deletion_warning_for_a_sandbox_protected_or_used_since_the_list() {
     let prot = kept(&h, "chatbot-b", json!({})).await;
     let used = kept(&h, "chatbot-b", json!({})).await;
     used_ago(&h, &due, 8 * DAY);
+    // Warned already, long ago: due now.
+    h.sql_exec("UPDATE sandboxes SET delete_warned = 1 WHERE name = ?1", [&due]);
     // In the warning window (due in under a day), not yet due.
     used_ago(&h, &prot, 6 * DAY + 12 * HOUR);
     used_ago(&h, &used, 6 * DAY + 12 * HOUR);

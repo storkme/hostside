@@ -199,7 +199,7 @@ surprise (a cap of 0, say) is taken, and `--check-config` says a `warning:` line
 | `[sweep] idle_secs`; `[audit] retention_days` | 1 or more | refused |
 | `[sweep] network_open_secs`, `reminder_secs`, `starting_stale_secs`, `notice_stale_secs` | 0 or more | at the next sweep |
 | `network_warn_secs` | up to 9223362036854775807 | no warning before the network is cut; so does a number below 0, with a `warning:` line |
-| `persistent_warn_secs` | up to 9223362036854775807 | no warning before the deletion; a number below 0 as above |
+| `persistent_warn_secs` | up to 9223362036854775807 | no warning: a kept sandbox is deleted at the end of its unused time; a number below 0 as above. Above 0, none is deleted for that time before its client was warned and the time the warning gave has come (SPEC.md, *The warning before a deletion*) |
 | `[runners.<name>] disk_reclaim_below_bytes`, `disks_reclaim_above_bytes` | 0 or more | disabled |
 | `disk_reclaim_target_bytes`, `disks_reclaim_target_bytes` | 0 or more | the threshold itself |
 | `disk_reclaim_min_age_secs` | 0 or more | no least age |

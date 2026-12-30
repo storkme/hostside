@@ -4302,10 +4302,36 @@ pass does, and the next pass, which comes at its time, ends one still waiting. B
 | idle 10 min (*Idle*: no broker call open, no running command, and no network count risen since the sweep's last look) | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
 | stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it, if it is still there: the sweep deletes the stopped sandboxes that are not kept that it finds (*Resume*); a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
 | off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`, and a sandbox's own hosts as one without it: *A client's own hosts*) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all`, or to what the sandbox's named grants leave (*Network grants*) (`PUT …/names`; no readback), its own hosts cleared; if the runner will not, stop it; stored grants are left alone. A cut the database does not take is made again by the next pass, and told by the one whose row says it | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
-| persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
+| persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), and past the time its client was warned of (*The warning before a deletion*, below); or stopped past its kept workspace's expiry, warned or not; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` `persistent_warn_secs` (a day) before, or, for one found past its time unwarned, at once, giving it that long; then `done` (action `delete`, with `logs_until`) |
 | a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
 | a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*), or whose disk this pass's list does not show on its own runner (a runner that did not answer its list has none reclaimed): another runner would answer the delete as done, and the disk would be given up where it is; the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
 | persistent, any age | none | `reminder`, at least daily (never for an environment) |
+
+**The warning before a deletion.** Nothing kept is deleted for the
+operator's time (`persistent_unused_secs`) without a warning first. The
+`warning` (action `delete`) goes out at the first pass within
+`persistent_warn_secs` of the end of a sandbox's unused time, and gives a
+time: that end, or `persistent_warn_secs` from the warning when that is later.
+Its `in_min` counts to that time, and the row keeps it (`delete_warned`, 0
+while no warning stands). The sandbox is deleted for its unused time only once
+it was warned, and not before the time the warning gave, whatever happened
+since: a sandbox found already past its time with no warning, because
+`persistent_unused_secs` was made shorter or turned on from 0 across a
+restart, or the host was off across the whole warning period, is warned at
+that pass and deleted `persistent_warn_secs` later if it is still unused. A
+time made shorter after a warning does not bring the deletion forward of what
+the warning said; a longer one puts it later, with no second warning. A
+warning whose row the database does not take is not given, and the sandbox is
+not deleted for its time until a later pass has written and given one. Any use
+takes the warning back (the touch clears `delete_warned`), so the next comes a
+full period before the new end. `persistent_warn_secs` 0 (or below) gives no
+warning, and a sandbox is deleted at the end of its unused time, as the key
+says. A stopped sandbox's kept workspace expiry (the create's
+`snapshot_expiry_ms`) is the client's own choice and does not wait: it is
+deleted then, with the warning before it sent as for the unused time when a
+pass falls within the period, and none when no pass did. A warning from an
+older broker, which stored 1, is a time long past: that sandbox is judged by
+its time alone.
 
 **A sandbox that comes back** (HS-320, 2026-12-25). A runner that lists a
 guest no more has not always lost it: the broker's config may have named
@@ -4560,7 +4586,10 @@ notice is its own business.
   - `warning` and `done`, each with an `action` of `cut_network`, `end_grant`
     (*Network grants*), `delete` or `cmd_finished`; a `done` with `action: delete` and `reason:
     "disk_pressure"` is a disk-pressure eviction (a plain time delete
-    carries no `reason`);
+    carries no `reason`); a `warning` of `delete` has `in_min`, the minutes
+    to the time the sweep will delete the sandbox, which it does not do before
+    that time unless the kept workspace's own expiry comes first (*The
+    warning before a deletion*);
   - `stopped`, with a `reason` of `timeout`, `idle`, `sweep`, `crash` (the
     guest ended on its own, or a halt ran out of grace, outside a client's
     stop), `out_of_memory` (the host's OOM killer killed the guest's VMM: the
@@ -5127,7 +5156,10 @@ it is held (the client can do nothing about it), and the time-limit `warning`
 is not sent. When the operator releases a sandbox that is past its time limit,
 or within its warning window, the limits move to a warning period from then,
 and the `warning` goes out at once, so the delete comes a full period later.
-A release counts as use for `last_used`, which is how that period is given.
+That period is a warning's time (*The warning before a deletion*, *Sweep*),
+or a later one a warning standing from before the hold gave, and a stopped
+sandbox's kept workspace expires no sooner; `last_used` stays the last use.
+With `persistent_warn_secs` 0 (or below) a release gives no period and no `warning`.
 The `stopped` notice of a held stop has
 `"held": true`; the field is left out otherwise. The mark is a column of the
 sandbox's row, so it survives a restart. Set `stop_holds = false` in

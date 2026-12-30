@@ -853,27 +853,40 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
 }
 
 /// Puts a sandbox back under the time limits, which skipped it while it was held or protected
-/// (or `gone`: `sweep::give_back`): `lift` clears that mark, and `row` is the row as it is then. One that is due (or within its
-/// warning window) is given a full warning period first: its limits are moved to that far from
-/// now, the flag is set and the `warning` goes out, as the sweep's would have a day before. The
+/// (or `gone`: `sweep::give_back`): `lift` clears that mark. One that is then due (or within its
+/// warning window), where there is a warning period, is given a full warning period first: the warning's time (`delete_warned`) is
+/// that far from now, or a later one a warning standing already gave, a stopped one's kept
+/// workspace expires no sooner, and the `warning` goes out, as the sweep's would have a day before. The
 /// mark and the limits are one transaction (HS-286): where either is not written nothing is, the
 /// sandbox stays kept, and its client is not told of a time it would not have.
 pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, row: &Row, lift: impl FnOnce(&Db) -> Result<(), E>) -> Result<(), E> {
     let warn = app.cfg.sweep.persistent_warn_secs;
-    let floor = crate::now() + warn;
-    let limited = !row.held && row.persistent && matches!(row.status.as_str(), "running" | "stopped");
-    let grace = limited && crate::sweep::delete_due(app, row).is_some_and(|due| due <= floor);
-    {
+    let now = crate::now();
+    let floor = now.saturating_add(warn);
+    let due = {
         let db = app.db();
         let tx = db.conn.unchecked_transaction()?;
         lift(&db)?;
-        if grace {
-            db.delete_warned_until(row.id, floor, crate::sweep::eff_unused(app, row))?;
-        }
+        // Judged on the row as it is here: a use takes no turn, so one may have come since the caller read it.
+        let fresh = db.one("id = ?1", [row.id])?;
+        let near = |r: &Row| {
+            let (unused, snap) = crate::sweep::limits(app, r);
+            [unused, snap].into_iter().flatten().min().is_some_and(|end| end <= floor)
+        };
+        let grace = warn > 0 && fresh.is_some_and(|r| !r.held && r.persistent && matches!(r.status.as_str(), "running" | "stopped") && near(&r));
+        // The time the row then says, which a warning standing from before may put later still.
+        let due = match grace {
+            true => {
+                db.delete_warned_until(row.id, floor)?;
+                db.one("id = ?1", [row.id])?.and_then(|r| crate::sweep::delete_due(app, &r, now)).or(Some(floor))
+            }
+            false => None,
+        };
         tx.commit()?;
-    }
-    if grace {
-        let in_min = (warn + 59) / 60;
+        due
+    };
+    if let Some(due) = due {
+        let in_min = (due - now).saturating_add(59) / 60;
         app.notice(&row.client, json!({"type": "warning", "action": "delete", "sandbox": row.name, "in_min": in_min}));
     }
     Ok(())

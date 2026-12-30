@@ -1973,7 +1973,7 @@ mod tests {
             status: status.into(),
             net_since: None,
             net_warned: 0,
-            delete_warned: false,
+            delete_warned: 0,
             reminded: 0,
             snapshot_size: None,
             snapshot_expires: None,

@@ -2067,6 +2067,228 @@ async fn use_resets_the_delete_warning() {
     assert!(h.fake.lock().unwrap().vms.contains_key(&h.vm_id(&name)));
 }
 
+/// The client's notices of a deletion, as `type/action`, the reminders left out.
+async fn of_delete(h: &H, client: &str) -> Vec<String> {
+    kinds(&h.notices(client).await).into_iter().filter(|k| k.ends_with("/delete")).collect()
+}
+
+/// The harness's config with no kept workspace expiry (`snapshot_expiration_max_ms` 0), so
+/// that only the unused time deletes a sandbox however far a test moves the clock.
+fn no_expiry(s: String) -> String {
+    s.replace("snapshot_expiration_max_ms = 604800000\n", "")
+}
+
+/// The time a deletion's warning gave a sandbox, as the row holds it (0: none stands).
+fn warned_until(h: &H, name: &str) -> i64 {
+    h.sql(&format!("SELECT delete_warned FROM sandboxes WHERE name = '{name}'"))
+}
+
+/// A kept sandbox already unused past `persistent_unused_secs` when that time is made shorter,
+/// or turned on from 0, across a restart of the broker, is not deleted at the first pass: it is
+/// warned then, and deleted a full warning period later.
+#[tokio::test]
+async fn a_shorter_unused_time_across_a_restart_warns_before_it_deletes() {
+    for (case, from, to, used) in [("seven days to one", "604800", "86400", 3 * DAY), ("turned on from 0", "0", "604800", 30 * DAY)] {
+        let h = start_with(|s| s.replace("persistent_unused_secs = 604800", &format!("persistent_unused_secs = {from}"))).await;
+        let name = h.create("assistant", json!({"persistent": true})).await;
+        h.stop("assistant", &name).await;
+        used_ago(&h, &name, used);
+        h.sweep(0).await;
+        assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec![]), "{case}: within its time before the restart");
+        let r = restart(&h, |s| s.replace(&format!("persistent_unused_secs = {from}\n"), &format!("persistent_unused_secs = {to}\n"))).await;
+        sweep_on(&r, 0).await;
+        assert_eq!(h.status_of(&name), "stopped", "{case}: not deleted at the first pass");
+        let ns: Vec<Value> = h.notices("assistant").await.into_iter().filter(|n| n["type"] == "warning").collect();
+        assert_eq!((ns.len(), ns[0]["action"].as_str(), ns[0]["in_min"].as_i64()), (1, Some("delete"), Some(DAY / 60)), "{case}: warned of a full period");
+        let until = warned_until(&h, &name);
+        assert!((until - hostsided::now() - DAY).abs() <= SLACK, "{case}: the row holds the time the warning gave: {until}");
+        sweep_on(&r, DAY - HOUR).await;
+        assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await.len()), ("stopped".to_string(), 1), "{case}: kept within it, and warned once");
+        sweep_on(&r, DAY + SLACK).await;
+        assert_eq!(h.status_of(&name), "deleted", "{case}: deleted at the time the warning gave");
+        assert_eq!(of_delete(&h, "assistant").await, ["warning/delete", "done/delete"], "{case}");
+    }
+}
+
+/// The host off across the whole warning period: the first pass after finds a sandbox past its
+/// time and never warned, and warns it; a use after that warning takes it back.
+#[tokio::test]
+async fn a_sandbox_past_its_time_with_no_warning_is_warned_first() {
+    let h = start_with(no_expiry).await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.sweep(5 * DAY).await;
+    assert_eq!(of_delete(&h, "assistant").await, Vec::<String>::new());
+    // Off from the fifth day to the tenth.
+    h.sweep(10 * DAY).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec!["warning/delete".to_string()]));
+    h.sweep(11 * DAY - HOUR).await;
+    assert_eq!(h.status_of(&name), "stopped", "within the warning's period");
+    h.sweep(11 * DAY + SLACK).await;
+    assert_eq!(h.status_of(&name), "deleted", "a full period after the warning");
+
+    // The same, with a use after the warning: it is taken back, and nothing is deleted then.
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    used_ago(&h, &name, 10 * DAY);
+    ack_all(&h, "assistant").await;
+    h.sweep(0).await;
+    assert_eq!(of_delete(&h, "assistant").await, ["warning/delete"]);
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 200);
+    h.stop("assistant", &name).await;
+    assert_eq!(warned_until(&h, &name), 0, "a use takes the warning back");
+    h.sweep(DAY + SLACK).await;
+    assert_eq!(h.status_of(&name), "stopped", "used since: not deleted at the time the warning gave");
+}
+
+/// An unused time made shorter after the warning was given does not bring the deletion forward
+/// of the time the warning gave.
+#[tokio::test]
+async fn a_time_shortened_after_the_warning_keeps_the_warnings_time() {
+    let h = start_with(no_expiry).await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    h.sweep(6 * DAY + SLACK).await;
+    assert_eq!(of_delete(&h, "assistant").await, ["warning/delete"]);
+    let r = restart(&h, |s| s.replace("persistent_unused_secs = 604800", "persistent_unused_secs = 86400")).await;
+    sweep_on(&r, 6 * DAY + 2 * MIN).await;
+    assert_eq!(h.status_of(&name), "stopped", "five days past the new time, but not yet the warning's");
+    sweep_on(&r, 7 * DAY - HOUR).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await.len()), ("stopped".to_string(), 1), "kept, and not warned again");
+    sweep_on(&r, 7 * DAY + 2 * SLACK).await;
+    assert_eq!(h.status_of(&name), "deleted", "at the warning's time");
+}
+
+/// An operator's release gives a sandbox past its time a full warning period, and never brings
+/// forward a later time a warning standing from before the hold gave: here the warning period
+/// was made shorter across a restart. Its notice says the time that stands, and `last_used`
+/// stays the last use.
+#[tokio::test]
+async fn a_release_keeps_the_later_time_of_a_warning_from_before() {
+    let h = start_ctl_with(no_expiry).await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    used_ago(&h, &name, 8 * DAY);
+    let used: i64 = h.sql(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'"));
+    h.sweep(0).await;
+    let until = warned_until(&h, &name);
+    assert!(until > hostsided::now() + DAY - SLACK, "warned: {until}");
+    let r = restart(&h, |s| s.replace("persistent_warn_secs = 86400", "persistent_warn_secs = 3600")).await;
+    h.sql_exec("UPDATE sandboxes SET held = 1 WHERE name = ?1", [&name]);
+    ack_all(&h, "assistant").await;
+    let released = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/release"), None).await;
+    assert_eq!(released.json()["changed"], true);
+    assert_eq!(warned_until(&h, &name), until, "the earlier warning's time stands");
+    let ns = h.notices("assistant").await;
+    assert_eq!(of_delete(&h, "assistant").await, ["warning/delete"]);
+    let in_min = ns.iter().find(|n| n["type"] == "warning").unwrap()["in_min"].as_i64().unwrap();
+    assert!((in_min - (until - hostsided::now() + 59) / 60).abs() <= 1, "the time that stands, not an hour: {in_min}");
+    assert_eq!(h.sql::<i64>(&format!("SELECT last_used FROM sandboxes WHERE name = '{name}'")), used, "a release is no use");
+    sweep_on(&r, 2 * HOUR).await;
+    assert_eq!(h.status_of(&name), "stopped", "past the hour the release would give");
+    sweep_on(&r, DAY + SLACK).await;
+    assert_eq!(h.status_of(&name), "deleted");
+}
+
+/// With `persistent_warn_secs = 0` no warning is given, and a sandbox past its time is deleted
+/// at the first pass, as before. A warning from an older broker, which stored 1 for it, is a time
+/// long past: the sandbox is judged by its time alone.
+#[tokio::test]
+async fn with_no_warning_period_or_an_older_warning_a_sandbox_is_deleted_at_its_time() {
+    let h = start_with(|s| s.replace("persistent_warn_secs = 86400", "persistent_warn_secs = 0")).await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    used_ago(&h, &name, 8 * DAY);
+    h.sweep(0).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("deleted".to_string(), vec!["done/delete".to_string()]));
+
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    used_ago(&h, &name, 8 * DAY);
+    h.sql_exec("UPDATE sandboxes SET delete_warned = 1 WHERE name = ?1", [&name]);
+    h.sweep(0).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("deleted".to_string(), vec!["done/delete".to_string()]));
+}
+
+/// A kept workspace's own expiry, the client's choice, does not wait for a warning: found past
+/// it by the first pass after the host was off across its warning, it is deleted then.
+#[tokio::test]
+async fn a_kept_workspace_past_its_own_expiry_is_deleted_without_waiting() {
+    let h = start().await;
+    let name = h.create("chatbot-b", json!({"persistent": true, "snapshot_expiry_ms": 2 * DAY * 1000})).await;
+    h.stop("chatbot-b", &name).await;
+    h.sweep(HOUR).await;
+    h.sweep(2 * DAY + MIN).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "chatbot-b").await), ("deleted".to_string(), vec!["done/delete".to_string()]));
+}
+
+/// A warning given while a resume waits for room (the sweep's, of the old expiry) is taken back by
+/// the resume: the sandbox is warned again before it is deleted for the time unused since.
+#[tokio::test]
+async fn a_resume_takes_back_a_warning_given_while_it_waited() {
+    let h = start_with(no_expiry).await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    // The warning lands between the resume's first touch and its boot.
+    h.sql_exec("CREATE TRIGGER warned AFTER UPDATE OF boot_asked_ms ON sandboxes WHEN NEW.boot_asked_ms IS NOT NULL
+                BEGIN UPDATE sandboxes SET delete_warned = 12345 WHERE id = NEW.id; END", []);
+    assert_eq!(h.call("assistant", "POST", &sb(&name, "/resume"), None).await.status, 200);
+    h.sql_exec("DROP TRIGGER warned", []);
+    assert_eq!(warned_until(&h, &name), 0);
+    h.stop("assistant", &name).await;
+    used_ago(&h, &name, 8 * DAY);
+    h.sweep(0).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec!["warning/delete".to_string()]));
+}
+
+/// With no warning period a release gives none and records none: turned on again before the next
+/// pass, the sandbox is warned first. With the longest one the config takes, the row stays
+/// readable and nothing is deleted.
+#[tokio::test]
+async fn a_release_with_no_warning_period_and_with_the_longest() {
+    for warn in ["0", "-3600", "9223362036854775807"] {
+        let h = start_ctl_with(|s| s.replace("persistent_warn_secs = 86400", &format!("persistent_warn_secs = {warn}"))).await;
+        let name = h.create("assistant", json!({"persistent": true})).await;
+        h.stop("assistant", &name).await;
+        used_ago(&h, &name, 8 * DAY);
+        h.sql_exec("UPDATE sandboxes SET held = 1 WHERE name = ?1", [&name]);
+        let released = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/release"), None).await;
+        assert_eq!(released.json()["changed"], true, "{warn}");
+        assert_eq!(h.call("assistant", "GET", &sb(&name, ""), None).await.status, 200, "{warn}: readable");
+        used_ago(&h, &name, 8 * DAY);
+        if warn.len() > 5 {
+            h.sweep(0).await;
+            // The release's warning, taken back by the read above, then the pass's.
+            assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec!["warning/delete".to_string(); 2]));
+            continue;
+        }
+        assert_eq!((warned_until(&h, &name), of_delete(&h, "assistant").await), (0, vec![]), "{warn}");
+        let r = restart(&h, |s| s.replace(&format!("persistent_warn_secs = {warn}"), "persistent_warn_secs = 86400")).await;
+        sweep_on(&r, 0).await;
+        assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec!["warning/delete".to_string()]), "{warn}");
+    }
+}
+
+/// A warning whose write the row does not take is not given, and the sandbox is not deleted for
+/// its unused time, however long the writes fail; the first pass that writes it warns.
+#[tokio::test]
+async fn a_warning_not_written_is_not_given_and_nothing_is_deleted() {
+    let h = start().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    h.stop("assistant", &name).await;
+    used_ago(&h, &name, 8 * DAY);
+    h.sql_exec("CREATE TRIGGER fail_write BEFORE UPDATE OF delete_warned ON sandboxes BEGIN SELECT RAISE(FAIL, 'injected'); END", []);
+    h.sweep(0).await;
+    h.sweep(2 * DAY).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec![]), "neither warned nor deleted");
+    h.sql_exec("DROP TRIGGER fail_write", []);
+    h.sweep(2 * DAY).await;
+    assert_eq!((h.status_of(&name), of_delete(&h, "assistant").await), ("stopped".to_string(), vec!["warning/delete".to_string()]));
+    h.sweep(3 * DAY + SLACK).await;
+    assert_eq!(h.status_of(&name), "deleted");
+}
+
 #[tokio::test]
 async fn stale_creates_fail_and_stale_notices_count() {
     // A notice is stale after five minutes here, so the sweep's clock moves
@@ -2384,7 +2606,9 @@ async fn a_client_may_opt_out_of_the_idle_expiry() {
     let b = h.create("chatbot-b", json!({"persistent": true, "profile": "github"})).await;
     h.stop("chatbot-a", &a).await;
     h.stop("chatbot-b", &b).await;
-    h.sweep(DAY + SLACK).await;
+    // Warned at the first pass, a day before its deletion.
+    h.sweep(MIN).await;
+    h.sweep(DAY + 2 * MIN).await;
     assert_eq!(h.status_of(&a), "stopped", "its own 0: idle time never deletes it");
     assert_eq!(h.status_of(&b), "deleted", "the global default still deletes it");
 }
@@ -2623,6 +2847,8 @@ async fn a_row_of_a_removed_client_is_judged_by_the_defaults() {
         rusqlite::params![name],
     );
     h.sweep(MIN).await;
+    assert_eq!(h.status_of(&name), "stopped", "warned first");
+    h.sweep(DAY + 2 * MIN).await;
     assert_eq!(h.status_of(&name), "deleted", "8 days unused against the global 7: deleted, by the defaults");
 }
 

@@ -257,20 +257,22 @@ async fn stray_end(app: &App, row: &Row, r: &runner::Runner, g: &runner::Guest) 
 ///
 /// The runner's `started_ms` read against the mark is the runner's clock against the broker's,
 /// as when the broker gives the runner its deadlines on its own clock: accepted.
-pub(crate) async fn settle_boot_asked(app: &App, row: &Row) -> Result<(), Unsettled> {
+///
+/// `Ok(true)`: the boot's guest was running, and this call's stop ended it.
+pub(crate) async fn settle_boot_asked(app: &App, row: &Row) -> Result<bool, Unsettled> {
     match row.runner.as_deref().and_then(|name| app.runners_map().get(name)) {
         Some(r) => settle_boot_on(app, row, r).await,
-        None if row.boot_asked_ms.is_none() || row.status == "running" => Ok(()),
+        None if row.boot_asked_ms.is_none() || row.status == "running" => Ok(false),
         None => Err(Unsettled::Busy),
     }
 }
 
 /// [`settle_boot_asked`] on the runner `r`: the row's own, or the one that lists its guest.
-async fn settle_boot_on(app: &App, row: &Row, r: &runner::Runner) -> Result<(), Unsettled> {
-    let Some(mark) = row.boot_asked_ms else { return Ok(()) };
+async fn settle_boot_on(app: &App, row: &Row, r: &runner::Runner) -> Result<bool, Unsettled> {
+    let Some(mark) = row.boot_asked_ms else { return Ok(false) };
     if row.status == "running" {
         // Its boot was recorded: the row's own rules end it.
-        return Ok(());
+        return Ok(false);
     }
     if app.db().resuming.contains_key(&row.id) {
         return Err(Unsettled::Busy);
@@ -287,8 +289,16 @@ async fn settle_boot_on(app: &App, row: &Row, r: &runner::Runner) -> Result<(), 
         Unsettled::Runner(e)
     };
     let ran = |g: &runner::Guest| g.started_ms.is_some_and(|started| started >= mark);
+    // This call's stop ended the guest where the end is not the guest's own (a crash as the stop came,
+    // say) and, for a stop that failed though the guest is stopped, is no older than the call.
+    let (asked, mut stopped) = (crate::now_ms(), false);
     let written = match r.stop(id).await {
-        Ok(g) if !g.stop_failed || ran(&g) => stray_stopped(app, row, r, g).await,
+        Ok(g) if !g.stop_failed || ran(&g) => {
+            let end = g.last_end.as_ref();
+            let its_own = end.is_some_and(|e| matches!(e.reason.as_str(), "crash" | "out_of_memory" | "deadline" | "runner_restart"));
+            stopped = !its_own && (!g.stop_failed || end.is_some_and(|e| e.at_ms >= asked));
+            stray_stopped(app, row, r, g).await
+        }
         Ok(_) => app.db().boot_settled(row.id).is_ok(),
         Err(runner::RunnerError::Refused { code, .. }) if code == "conflict" => {
             let g = r.get(id).await.map_err(failed)?;
@@ -303,7 +313,7 @@ async fn settle_boot_on(app: &App, row: &Row, r: &runner::Runner) -> Result<(), 
         }
         Err(e) => return Err(failed(e)),
     };
-    written.then_some(()).ok_or(Unsettled::Db)
+    written.then_some(stopped).ok_or(Unsettled::Db)
 }
 
 /// Why a lost boot is not settled yet; its mark is as it was.

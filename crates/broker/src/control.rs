@@ -577,22 +577,20 @@ async fn stop_lost_boot(app: &Arc<App>, row: &Row) -> Result<LostBoot, BrokerErr
         Some(sid) => app.db().revoke_failure_open(&row.client, &row.name, sid)?.is_some(),
         None => false,
     };
-    match crate::sweep::settle_boot_asked(app, row).await {
-        Ok(()) => {}
-        // The row says already that its runner has no such guest, and so does the answer (`gone`).
+    match left_guest(app, row).await {
+        LeftGuest::Stopped | LeftGuest::NotRunning => {}
         // No stop was made, so an earlier failure is not recorded as applied.
-        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" && row.status == "gone" => return Ok(LostBoot::None),
-        // Found out now: the row goes `gone`, closed, and the call says that no stop was made, as a
-        // running sandbox's does. A runner set up anew may not be the one that booted the guest.
-        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" => {
-            app.mark_gone(row);
+        LeftGuest::KnownGone => return Ok(LostBoot::None),
+        // A runner set up anew may not be the one that booted the guest: the call says that no stop
+        // was made, as a running sandbox's does.
+        LeftGuest::Missing => {
             audit_revoked(app, row);
             return Err(BrokerError::upstream(format!(
                 "{} is revoked, but its runner has no guest for it: one its last resume may have left running was not stopped",
                 row.name
             )));
         }
-        Err(Unsettled::Busy | Unsettled::Runner(_) | Unsettled::Db) => {
+        LeftGuest::NotStopped => {
             app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(app, row));
             return Err(BrokerError::upstream(format!(
                 "{} is revoked, but a guest its last resume may have left running could not be stopped; the sweep tries again",
@@ -601,6 +599,37 @@ async fn stop_lost_boot(app: &Arc<App>, row: &Row) -> Result<LostBoot, BrokerErr
         }
     }
     Ok(if failed_before { LostBoot::FailedBefore } else { LostBoot::None })
+}
+
+/// What came of the guest a boot with no known answer may have left running.
+enum LeftGuest {
+    /// It ran, and is stopped now.
+    Stopped,
+    /// It had ended by itself, or never booted.
+    NotRunning,
+    /// The row says already that its runner has no such guest (`gone`), and the runner still says so.
+    KnownGone,
+    /// The runner has no such guest, found out now: the row is `gone`.
+    Missing,
+    /// It may still run. The boot's mark stays, so each sweep tries the stop again.
+    NotStopped,
+}
+
+/// Stops the guest a boot with no known answer may have left running under a row that does not run.
+/// The caller holds the sandbox's turn.
+async fn left_guest(app: &App, row: &Row) -> LeftGuest {
+    match crate::sweep::settle_boot_asked(app, row).await {
+        Ok(true) => LeftGuest::Stopped,
+        Ok(false) => LeftGuest::NotRunning,
+        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" => match row.status.as_str() {
+            "gone" => LeftGuest::KnownGone,
+            _ => {
+                app.mark_gone(row);
+                LeftGuest::Missing
+            }
+        },
+        Err(Unsettled::Busy | Unsettled::Runner(_) | Unsettled::Db) => LeftGuest::NotStopped,
+    }
 }
 
 /// The row was revoked already and holds nothing a revoke would take.
@@ -700,6 +729,25 @@ fn revoke_applied(row: &Row) -> Value {
     json!({"by": "control", "reason": REVOKE_APPLIED, "session": row.session_id, "to_profiles": ["deny-all"], "to": "deny-all"})
 }
 
+/// The control stop of the guest a lost resume may have left running: whether one ran that is
+/// stopped now. A hold is kept whatever comes of it.
+async fn stop_left_guest(app: &App, row: &Row) -> Result<bool, BrokerError> {
+    let failed = |said: &str| {
+        app.audit(&row.client, Some(&row.name), kind::STOP, None, json!({"by": "control", "was": row.status, "failed": true}));
+        BrokerError::upstream(format!("{}: {said}", row.name))
+    };
+    match left_guest(app, row).await {
+        LeftGuest::Stopped => {}
+        LeftGuest::NotRunning | LeftGuest::KnownGone => return Ok(false),
+        LeftGuest::Missing => return Err(failed("its runner has no guest for it, so one its last resume may have left running was not stopped")),
+        LeftGuest::NotStopped => return Err(failed("a guest its last resume may have left running could not be stopped; the sweep tries again")),
+    }
+    app.audit(&row.client, Some(&row.name), kind::STOP, None, json!({"by": "control", "was": row.status, "left_running": true}));
+    app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
+    info!(client = %row.client, sandbox = %row.name, "stopped (a guest its last resume left running)");
+    Ok(true)
+}
+
 /// An emergency stop: any running sandbox, from outside the client. A
 /// non-persistent one is deleted by `after_stop`, as any stop's is, and is
 /// never held. With `stop_holds` (the default) a persistent one is held: its
@@ -720,7 +768,8 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
             ))
         }
         "running" => {}
-        // stopped, gone, failed: nothing to end. A kept one is still held.
+        // stopped, gone, failed: nothing to end, but a guest that a resume with a lost answer may
+        // have left running. A kept one is still held, and before that guest's stop is asked for.
         _ => {
             let hold = holds && row.persistent && matches!(row.status.as_str(), "stopped" | "gone");
             if hold && !row.held {
@@ -735,8 +784,9 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
                 app.metrics.inc("hostside_control_actions_total", &[("action", "stop")]);
                 info!(client = %row.client, sandbox = %row.name, "held (control stop of a stopped sandbox)");
             }
+            let changed = row.boot_asked_ms.is_some() && stop_left_guest(app, &row).await?;
             return Ok(Json(json!({
-                "sandbox": row.name, "client": row.client, "status": row.status, "changed": false,
+                "sandbox": row.name, "client": row.client, "status": row.status, "changed": changed,
                 "held": row.held || hold,
             }))
             .into_response());

@@ -199,7 +199,7 @@ async fn with_its_end(app: &App, row: Row) -> Result<Row, BrokerError> {
 /// the guest be found again.
 pub(super) async fn settle_lost_boot(app: &App, row: &Row, what: &str) -> Result<(), BrokerError> {
     match crate::sweep::settle_boot_asked(app, row).await {
-        Ok(()) => Ok(()),
+        Ok(_) => Ok(()),
         Err(Unsettled::Runner(e)) => Err(app.runner_err(row, e, what)),
         Err(Unsettled::Busy | Unsettled::Db) => Err(BrokerError::internal()),
     }

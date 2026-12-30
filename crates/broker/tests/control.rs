@@ -1260,3 +1260,119 @@ async fn one_spelling_two_owners() {
         .map(String::from);
     assert!(hostsided::control::cli(&args).await.unwrap().contains("stopped"));
 }
+
+/// A kept sandbox, `stopped` in the table, whose resume booted its guest and lost the answer.
+async fn lost_resume(h: &H) -> String {
+    let name = h.create("assistant", json!({"profile": "deps-npm", "persistent": true})).await;
+    assert_eq!(h.stop("assistant", &name).await.status, 200);
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await.status, 502);
+    assert_eq!((h.status_of(&name).as_str(), h.on_runner(&name).0.as_str()), ("stopped", "running"));
+    name
+}
+
+fn refuse_stop(h: &H) {
+    h.fake.lock().unwrap().fail_on = Some(("/stop".into(), 500, json!({"error": {"code": "internal", "message": "runner words"}})));
+}
+
+/// Its audit rows by `control`, without the times.
+fn control_stops(h: &H, name: &str) -> Vec<Value> {
+    let db = h.db();
+    let mut st = db.prepare("SELECT details FROM audit WHERE sandbox = ?1 AND kind = 'stop' AND json_extract(details, '$.by') = 'control' ORDER BY id").unwrap();
+    let rows = st.query_map([name], |r| r.get::<_, String>(0)).unwrap();
+    rows.map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect()
+}
+
+/// An emergency stop also stops a sandbox left running by a lost resume, before it answers.
+#[tokio::test]
+async fn a_control_stop_after_a_lost_resume_stops_the_guest_it_left_running() {
+    let h = start_ctl().await;
+    let name = lost_resume(&h).await;
+    let path = format!("/control/v1/sandboxes/{name}/stop");
+    let r = h.ctl("POST", &path, None).await;
+    let o = r.json();
+    assert_eq!((r.status, o["status"].as_str(), o["changed"].as_bool(), o["held"].as_bool()), (200, Some("stopped"), Some(true), Some(true)), "{o}");
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    assert_eq!(control_stops(&h, &name), [json!({"by": "control", "was": "stopped", "held": true}), json!({"by": "control", "was": "stopped", "left_running": true})]);
+    let stops = h.reqs_to("POST", "/stop").len();
+    assert_eq!(h.ctl("POST", &path, None).await.json()["changed"], false);
+    assert_eq!(h.reqs_to("POST", "/stop").len(), stops, "nothing is left to stop");
+}
+
+/// While that guest can't be stopped the call fails and says so, the sandbox held; the sweep
+/// stops the guest of a held sandbox too.
+#[tokio::test]
+async fn a_control_stop_that_cannot_stop_a_lost_resume_s_guest_fails_held_and_the_sweep_stops_it() {
+    let h = start_ctl().await;
+    let name = lost_resume(&h).await;
+    refuse_stop(&h);
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(h.on_runner(&name).0, "running");
+    assert_eq!(h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await.code(), "broker_held");
+    assert_eq!(control_stops(&h, &name), [json!({"by": "control", "was": "stopped", "held": true}), json!({"by": "control", "was": "stopped", "failed": true})]);
+    h.sweep(0).await;
+    assert_eq!(h.on_runner(&name).0, "stopped");
+}
+
+/// The runner has no such guest: held and `gone`, and the call says that nothing was stopped.
+#[tokio::test]
+async fn a_control_stop_after_a_lost_resume_says_when_the_runner_has_no_such_guest() {
+    let h = start_ctl().await;
+    let name = lost_resume(&h).await;
+    let id = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.remove(&id);
+    let path = format!("/control/v1/sandboxes/{name}/stop");
+    assert_eq!(h.ctl("POST", &path, None).await.status, 502);
+    let r = h.ctl("POST", &path, None).await;
+    let o = r.json();
+    assert_eq!((r.status, o["status"].as_str(), o["changed"].as_bool(), o["held"].as_bool()), (200, Some("gone"), Some(false), Some(true)), "{o}");
+}
+
+/// A boot that never came to be has no guest to stop: `changed` stays false.
+#[tokio::test]
+async fn a_control_stop_after_a_resume_that_never_booted_changes_nothing() {
+    let h = start_ctl().await;
+    let name = h.create("assistant", json!({"persistent": true})).await;
+    assert_eq!(h.stop("assistant", &name).await.status, 200);
+    assert_eq!(h.sql_exec("UPDATE sandboxes SET boot_asked_ms = ?1, session_id = 'never-ran' WHERE name = ?2", [&(hostsided::now_ms() + 1000).to_string(), &name]), 1);
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!((r.status, r.json()["changed"].as_bool()), (200, Some(false)), "{}", r.json());
+    assert_eq!(control_stops(&h, &name), [json!({"by": "control", "was": "stopped", "held": true})]);
+}
+
+/// A guest that had ended by itself before the call was not stopped by it: `changed` stays false.
+#[tokio::test]
+async fn a_control_stop_after_a_lost_resume_whose_guest_crashed_changes_nothing() {
+    let h = start_ctl().await;
+    let name = lost_resume(&h).await;
+    let id = h.vm_id(&name);
+    h.fake.lock().unwrap().crash(&id);
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!((r.status, r.json()["changed"].as_bool()), (200, Some(false)), "{}", r.json());
+    assert_eq!(control_stops(&h, &name), [json!({"by": "control", "was": "stopped", "held": true})]);
+}
+
+/// A stop that ends the guest and then fails, its disk not on the drive, was this call's all the
+/// same.
+#[tokio::test]
+async fn a_control_stop_after_a_lost_resume_whose_disk_is_not_written_says_what_it_ended() {
+    let h = start_ctl().await;
+    let name = lost_resume(&h).await;
+    h.fake.lock().unwrap().unwritten_stops_after = Some(0);
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!((r.status, r.json()["changed"].as_bool()), (200, Some(true)), "{}", r.json());
+    assert_eq!(control_stops(&h, &name)[1]["left_running"], true);
+}
+
+/// A guest that crashes as the stop comes, whose disk is then not written, ended by itself.
+#[tokio::test]
+async fn a_control_stop_after_a_lost_resume_whose_guest_crashes_as_it_comes_changes_nothing() {
+    let h = start_ctl().await;
+    let name = lost_resume(&h).await;
+    h.fake.lock().unwrap().end_before = Some(("/stop".into(), h.vm_id(&name)));
+    refuse_stop(&h);
+    let r = h.ctl("POST", &format!("/control/v1/sandboxes/{name}/stop"), None).await;
+    assert_eq!((r.status, r.json()["changed"].as_bool()), (200, Some(false)), "{}", r.json());
+    assert_eq!(control_stops(&h, &name), [json!({"by": "control", "was": "stopped", "held": true})]);
+}

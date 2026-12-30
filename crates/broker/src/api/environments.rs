@@ -216,7 +216,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     };
     let runner = app.runner_of(&row)?;
     match crate::sweep::settle_boot_asked(app, &row).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Unsettled::Busy) => return Err(seal_conflict()),
         Err(Unsettled::Db) => return Err(BrokerError::internal()),
         Err(Unsettled::Runner(e)) => return Err(upstream(e, "the seal")),

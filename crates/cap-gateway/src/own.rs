@@ -634,7 +634,7 @@ fn judge_upstream(name: &str, def: &Value, setting: &Setting) -> Result<JudgedUp
     if let Some(word) = first_word(&faults) {
         return Err(no(word));
     }
-    let menu = Upstream::Http { base: base.to_string(), auth: None, timeout_secs, allow_private: setting.allow_private, ca_file: None };
+    let menu = Upstream::Http { base: base.to_string(), auth: None, timeout_secs, allow_private: setting.allow_private, ca_file: None, user_agent: None };
     let base = Base::parse(base).map_err(|_| no(BAD_DEFINITION))?;
     let target = Target::new(base, setting.allow_private, None).map_err(|_| no(BAD_DEFINITION))?;
     let target = match setting.resolver.clone() {
@@ -925,6 +925,7 @@ mod tests {
             (json!({ "upstreams": { "search": "https://x" }, "capabilities": {}, "keys": {} }), "upstream search", NOT_A_PART),
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "allow_private": true } }, "capabilities": {}, "keys": {} }), "upstream search", NOT_ALLOWED),
             (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "ca_file": "/etc/ca.pem" } }, "capabilities": {}, "keys": {} }), "upstream search", NOT_ALLOWED),
+            (json!({ "upstreams": { "search": { "kind": "http", "base": "https://x.example", "user_agent": "bot/1.0" } }, "capabilities": {}, "keys": {} }), "upstream search", NOT_ALLOWED),
             (json!({ "upstreams": { "search": { "kind": "http" } }, "capabilities": {}, "keys": {} }), "upstream search", BAD_DEFINITION),
             (json!({ "upstreams": { "search": { "kind": "http", "base": base } }, "capabilities": {}, "keys": {} }), "upstream search", ADDRESS),
             (json!({ "upstreams": { "search": { "kind": "http", "base": "http://127.0.0.1" } }, "capabilities": {}, "keys": {} }), "upstream search", ADDRESS),
@@ -1015,7 +1016,7 @@ mod tests {
         for (base, timeout_secs, header) in cases {
             for name in ["u", "Search"] {
                 let auth = header.map(|h| config::Auth::HeaderFile { header: h.to_string(), file: "/keys/k".into() });
-                let up = Upstream::Http { base: base.to_string(), auth, timeout_secs, allow_private: false, ca_file: None };
+                let up = Upstream::Http { base: base.to_string(), auth, timeout_secs, allow_private: false, ca_file: None, user_agent: None };
                 let menu = config::check_upstream(name, &up, &BTreeSet::new()).first().map(|f| f.word);
                 let auth = header.map(|h| json!({ "kind": "header", "header": h }));
                 let def = json!({ "kind": "http", "base": base, "timeout_secs": timeout_secs, "auth": auth });

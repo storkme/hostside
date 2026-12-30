@@ -86,6 +86,8 @@ pub struct HttpUp {
     pub name: String,
     pub target: Target,
     pub timeout: Duration,
+    /// The `user-agent` of every call to it, checked at load.
+    pub user_agent: HeaderValue,
     from: Option<Auth>,
     credential: Mutex<Option<Arc<Credential>>>,
 }
@@ -99,7 +101,7 @@ impl HttpUp {
     /// file and never reloaded, and its certificate verified by the public
     /// roots alone.
     pub(crate) fn own(name: &str, target: Target, timeout: Duration, credential: Option<Credential>) -> HttpUp {
-        HttpUp { name: name.to_string(), target, timeout, from: None, credential: Mutex::new(credential.map(Arc::new)) }
+        HttpUp { name: name.to_string(), target, timeout, user_agent: HeaderValue::from_static("hostside-gateway"), from: None, credential: Mutex::new(credential.map(Arc::new)) }
     }
 }
 
@@ -150,7 +152,7 @@ impl Net {
         for (name, up) in upstreams {
             match up {
                 Upstream::Unix { .. } => {}
-                Upstream::Http { base, auth, timeout_secs, allow_private, ca_file } => {
+                Upstream::Http { base, auth, timeout_secs, allow_private, ca_file, user_agent } => {
                     let credential = match auth.as_ref().map(Credential::read).transpose() {
                         Ok(c) => c.map(Arc::new),
                         Err(e) => {
@@ -162,7 +164,7 @@ impl Net {
                         Ok(target) => {
                             http.insert(
                                 name.clone(),
-                                Arc::new(HttpUp { name: name.clone(), target, timeout: Duration::from_secs(*timeout_secs), from: auth.clone(), credential: Mutex::new(credential) }),
+                                Arc::new(HttpUp { name: name.clone(), target, timeout: Duration::from_secs(*timeout_secs), user_agent: user_agent.as_deref().and_then(|a| HeaderValue::from_str(a).ok()).unwrap_or_else(|| HeaderValue::from_static("hostside-gateway")), from: auth.clone(), credential: Mutex::new(credential) }),
                             );
                         }
                         Err(e) => bad.push(format!("upstreams.{name}.base: {e}")),

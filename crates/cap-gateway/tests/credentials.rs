@@ -126,6 +126,15 @@ allow_private = true
 timeout_secs = 10
 @CA@
 
+[upstreams.plain-agent]
+kind = "http"
+base = "@BASE@/static"
+auth = { kind = "bearer_file", file = "@DIR@/bearer" }
+user_agent = "example-bot/1.0 (+https://bot.example.com)"
+allow_private = true
+timeout_secs = 10
+@CA@
+
 [upstreams.plain-slow]
 kind = "http"
 base = "@BASE@/static"
@@ -248,6 +257,20 @@ kind = "http_route"
 upstream = "plain-basic"
 methods = ["GET"]
 path_template = "/items/{kind}/{id}"
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
+[capabilities."agent.route"]
+kind = "http_route"
+upstream = "plain-agent"
+methods = ["GET"]
+path_template = "/items/{kind}/{id}"
+ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
+
+[capabilities."agent.api"]
+kind = "http_api"
+upstream = "plain-agent"
+methods = ["GET"]
+allow_prefixes = ["/items"]
 ceiling = { per_day = 1000, per_minute = 1000, concurrent = 8, body_max_bytes = 65536, response_max_bytes = 1048576 }
 
 [capabilities."plain.slow"]
@@ -850,6 +873,30 @@ async fn an_http_api_is_every_path_under_its_prefixes_with_the_credential_and_th
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_upstream_that_names_a_user_agent_is_called_with_it_by_each_kind() {
+    let rig = Rig::new().await;
+    rig.grant(json!({"agent.route": {}, "agent.api": {}, "plain.items": {}, "plain.api": {}})).await.unwrap();
+    let guest = [("User-Agent", "the-guests-own/9")];
+    for path in ["/call/agent.route/items/book/7", "/call/agent.api/items/book/7"] {
+        let r = rig.send("GET", path, &guest, b"").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    // An upstream that names none is called as it was, whatever the caller said.
+    for path in ["/call/plain.items/items/book/7", "/call/plain.api/items/book/7"] {
+        let r = rig.send("GET", path, &guest, b"").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    let calls = rig.hub.calls();
+    assert_eq!(calls.len(), 4);
+    for call in &calls[..2] {
+        assert_eq!(call.header("user-agent"), Some("example-bot/1.0 (+https://bot.example.com)"));
+    }
+    for call in &calls[2..] {
+        assert_eq!(call.header("user-agent"), Some("hostside-gateway"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_secret_file_others_can_read_fails_the_start() {
     for wide in ["bearer", "api-key", "user-pass", "app.pem"] {
         let dir = tempfile::tempdir().unwrap();
@@ -888,7 +935,7 @@ async fn a_reload_reads_the_secrets_again_and_forgets_every_token() {
 
     // A file that others can now read is not read: what was held is kept, and its upstreams are named.
     write_secret(&rig.dir.path().join("bearer"), "static-bearer-wide-77aa", 0o644);
-    assert_eq!(rig.gateway().net.reload(), ["plain-bearer", "plain-shut", "plain-slow"]);
+    assert_eq!(rig.gateway().net.reload(), ["plain-agent", "plain-bearer", "plain-shut", "plain-slow"]);
     assert_eq!(rig.get("/call/plain.items/items/book/7").await.status, 200);
     assert_eq!(rig.hub.calls().last().unwrap().header("authorization"), Some(format!("Bearer {rotated}").as_str()));
 }

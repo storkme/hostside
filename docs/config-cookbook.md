@@ -222,6 +222,8 @@ allow_query_keys = ["beta"]
 ceiling = { per_day = 2000, per_minute = 30, concurrent = 4, body_max_bytes = 4194304, response_max_bytes = 16777216 }
 ```
 
+Calls leave with `user-agent: hostside-gateway`. An API that wants a caller to say who it is (some public weather APIs ask for an application's name and a contact) gets the operator's own line, on its upstream: `user_agent = "example-bot/1.0 (+https://bot.example.com)"`. The guest's own `user-agent` is dropped either way.
+
 deploy/hostside-gateway.toml also has `model.count_tokens`, as a commented-out block, and says what the operator takes on: anything in a sandbox holding the grant can spend the key, and the prompts leave for the provider whatever the profile. The key file is an API key (not a subscription login), owned by `hostside-gateway`, mode 0400.
 
 The CLI reaches the guest as a bundle: a read-only ext4 image holding the CLI's binary, mounted at `/opt/bundle`. Its build lives in `scripts/kvm_proof.sh` today (`mke2fs -d` over a directory with the binary, then owned by root, mode 0444); nothing else in the repository makes one. `runner.toml` names it, on `state_dir`'s filesystem. `bundles` is a top-level key too, so it goes before the first `[table]` of the file, as `cap_service_uid` does: `bundles = { claude-bundle = "/var/lib/hostside-runner/images/claude-bundle.ext4" }`.

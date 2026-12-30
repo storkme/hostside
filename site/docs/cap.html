@@ -197,7 +197,8 @@ and <code>limits</code> as any grant does.</p>
 listed, when it is a <code>GET</code> or a <code>HEAD</code> with a body, when <code>&lt;rest&gt;</code> is under no
 prefix (an empty <code>&lt;rest&gt;</code> is <code>/</code>), or when its query is not the menu's. It goes
 on as an <code>http_route</code>'s does: the upstream <code>base</code>'s path in front of <code>&lt;rest&gt;</code>,
-the upstream's <code>auth</code> in place of any credential of the caller's, <code>user-agent: hostside-gateway</code>, the listed headers and no other, <strong>no identity stamps</strong>
+the upstream's <code>auth</code> in place of any credential of the caller's, the upstream's
+<code>user-agent</code> (<code>hostside-gateway</code> unless it names one), the listed headers and no other, <strong>no identity stamps</strong>
 (those are a <code>backend</code>'s alone), and a body on any other method as it comes: its
 <code>content-type</code> goes on only if <code>allow_headers</code> lists it. The answer comes back as
 an <code>http_route</code>'s, under the same limits.</p>
@@ -241,8 +242,20 @@ finer grant than a menu entry: to hand out less, write a smaller entry.</p>
 root's or the gateway's own user's, and not writable by a group or by
 others. Whoever writes the menu decides what every guest may ask.</p>
 <h3 id="upstreams">Upstreams</h3>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>kind</code></th><th>keys</th><th></th></tr></thead><tbody><tr><td><code>unix</code></td><td><code>socket</code>, <code>timeout_secs</code></td><td>a tool on this host. Only a <code>backend</code> goes here, and a <code>backend</code> goes nowhere else: a tool is believed because its socket admits the gateway's uid alone, and nothing reached over TCP can check that</td></tr><tr><td><code>http</code></td><td><code>base</code>, <code>auth</code>, <code>timeout_secs</code>, <code>allow_private</code>, <code>ca_file</code></td><td>an HTTP API. <code>base</code> is <code>https://host[:port][/prefix]</code>. <code>auth</code>, optional, is one of <code>{ kind = "bearer_file", file }</code>, <code>{ kind = "header_file", header, file }</code>, <code>{ kind = "basic_file", file }</code> (the file's one line being the token, the header's value, or <code>user:password</code>). A <code>header</code> with <code>capability</code> in its name is refused</td></tr><tr><td><code>github_app</code></td><td><code>app_id</code>, <code>installations</code>, <code>private_key_file</code>, <code>api_base</code>, <code>git_base</code>, <code>timeout_secs</code>, <code>allow_private</code>, <code>ca_file</code></td><td>GitHub as an App. <code>installations = { "&lt;owner&gt;" = &lt;installation id&gt; }</code> names every owner the gateway acts for, lowercase; an owner not there is refused, and there is no default. An installation is one owner's: the same id named twice is refused. <code>api_base</code> and <code>git_base</code> default to GitHub's own</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th><code>kind</code></th><th>keys</th><th></th></tr></thead><tbody><tr><td><code>unix</code></td><td><code>socket</code>, <code>timeout_secs</code></td><td>a tool on this host. Only a <code>backend</code> goes here, and a <code>backend</code> goes nowhere else: a tool is believed because its socket admits the gateway's uid alone, and nothing reached over TCP can check that</td></tr><tr><td><code>http</code></td><td><code>base</code>, <code>auth</code>, <code>timeout_secs</code>, <code>allow_private</code>, <code>ca_file</code>, <code>user_agent</code></td><td>an HTTP API. <code>base</code> is <code>https://host[:port][/prefix]</code>. <code>auth</code>, optional, is one of <code>{ kind = "bearer_file", file }</code>, <code>{ kind = "header_file", header, file }</code>, <code>{ kind = "basic_file", file }</code> (the file's one line being the token, the header's value, or <code>user:password</code>). A <code>header</code> with <code>capability</code> in its name is refused</td></tr><tr><td><code>github_app</code></td><td><code>app_id</code>, <code>installations</code>, <code>private_key_file</code>, <code>api_base</code>, <code>git_base</code>, <code>timeout_secs</code>, <code>allow_private</code>, <code>ca_file</code></td><td>GitHub as an App. <code>installations = { "&lt;owner&gt;" = &lt;installation id&gt; }</code> names every owner the gateway acts for, lowercase; an owner not there is refused, and there is no default. An installation is one owner's: the same id named twice is refused. <code>api_base</code> and <code>git_base</code> default to GitHub's own</td></tr></tbody></table></div>
 <p><code>timeout_secs</code> (1 to 300, default 60) is the wait for a response's head.</p>
+<p><code>user_agent</code>, on an <code>http</code> upstream alone, is the <code>user-agent</code> of every call
+through it, an <code>http_route</code>'s and an <code>http_api</code>'s alike: for an API that wants
+a caller to say who it is, as <code>user_agent = "example-bot/1.0 (+https://bot.example.com)"</code>. It is the operator's: not empty, no space at
+either end, visible ASCII and spaces only, at most 256 bytes, or the load
+refuses it (<code>upstreams.&lt;name&gt;.user_agent</code>). Without it the value is
+<code>hostside-gateway</code>. A caller's own <code>user-agent</code> is dropped as ever and
+<code>allow_headers</code> still refuses the name. The gateway does not tell the guest
+the value, but it is no secret: an API that repeats a request's headers in its
+answer shows it, so put no key in it. A
+Git call keeps its fixed <code>git/…</code>, a <code>github_app</code> upstream's calls keep
+<code>hostside-gateway</code>, and a trusted client's own <code>http</code> upstream has no such
+key (<code>not_allowed</code>).</p>
 <p><strong>How an upstream on a network is reached</strong> (<code>H-15</code>; <code>crates/cap-gateway/src/outbound.rs</code>):</p>
 <ul>
 <li><strong><code>https</code> and a name</strong>, unless the upstream says <code>allow_private = true</code>.
@@ -1545,7 +1558,7 @@ sandbox's own capability it says the definition is the client's.</p>
 <p>The guest's own <code>x-api-key</code> and <code>Authorization</code> are not on it, so they do
 not go on (the credential's header cannot be named in <code>allow_headers</code> at
 all), and neither does anything else the SDKs add (<code>x-stainless-*</code>, <code>x-app</code>,
-<code>user-agent</code>, which the gateway sets itself). Nothing the guest holds is
+<code>user-agent</code>, which the gateway sets itself: <code>hostside-gateway</code>, or the upstream's <code>user_agent</code>). Nothing the guest holds is
 the key: it needs a value of its own only because the CLI will not start
 without one.</p>
 <p><strong>What a grant of these is.</strong> The calls of an <code>http</code> upstream name no
@@ -1822,7 +1835,7 @@ and made no call, until <code>socksio</code> was installed beside it.</li>
 <p><code>allow_headers</code> is the caller's headers that go on; <strong>no other does</strong>
 (<code>listed_headers</code> in <code>crates/cap-gateway/src/plan.rs</code>: a loop over <code>allow_headers</code> copies
 those headers from the request into a new header map, and <code>User-Agent</code> is then
-set to <code>hostside-gateway</code>; the names <code>--check-config</code> refuses are
+set to the upstream's <code>user_agent</code> (<code>hostside-gateway</code> unless it names one); the names <code>--check-config</code> refuses are
 <code>never_forwarded</code> in <code>crates/cap-gateway/src/config.rs</code>). An ordinary header
 that is not on the list is left behind, and the call is made without it if
 the rest of the checks pass. Leaving it behind is not a refusal and is not

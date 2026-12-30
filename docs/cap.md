@@ -178,8 +178,8 @@ A call is `/call/<name>/<rest>`. It is refused unsent when its method is not
 listed, when it is a `GET` or a `HEAD` with a body, when `<rest>` is under no
 prefix (an empty `<rest>` is `/`), or when its query is not the menu's. It goes
 on as an `http_route`'s does: the upstream `base`'s path in front of `<rest>`,
-the upstream's `auth` in place of any credential of the caller's, `user-agent:
-hostside-gateway`, the listed headers and no other, **no identity stamps**
+the upstream's `auth` in place of any credential of the caller's, the upstream's
+`user-agent` (`hostside-gateway` unless it names one), the listed headers and no other, **no identity stamps**
 (those are a `backend`'s alone), and a body on any other method as it comes: its
 `content-type` goes on only if `allow_headers` lists it. The answer comes back as
 an `http_route`'s, under the same limits.
@@ -250,10 +250,24 @@ others. Whoever writes the menu decides what every guest may ask.
 | `kind` | keys | |
 |---|---|---|
 | `unix` | `socket`, `timeout_secs` | a tool on this host. Only a `backend` goes here, and a `backend` goes nowhere else: a tool is believed because its socket admits the gateway's uid alone, and nothing reached over TCP can check that |
-| `http` | `base`, `auth`, `timeout_secs`, `allow_private`, `ca_file` | an HTTP API. `base` is `https://host[:port][/prefix]`. `auth`, optional, is one of `{ kind = "bearer_file", file }`, `{ kind = "header_file", header, file }`, `{ kind = "basic_file", file }` (the file's one line being the token, the header's value, or `user:password`). A `header` with `capability` in its name is refused |
+| `http` | `base`, `auth`, `timeout_secs`, `allow_private`, `ca_file`, `user_agent` | an HTTP API. `base` is `https://host[:port][/prefix]`. `auth`, optional, is one of `{ kind = "bearer_file", file }`, `{ kind = "header_file", header, file }`, `{ kind = "basic_file", file }` (the file's one line being the token, the header's value, or `user:password`). A `header` with `capability` in its name is refused |
 | `github_app` | `app_id`, `installations`, `private_key_file`, `api_base`, `git_base`, `timeout_secs`, `allow_private`, `ca_file` | GitHub as an App. `installations = { "<owner>" = <installation id> }` names every owner the gateway acts for, lowercase; an owner not there is refused, and there is no default. An installation is one owner's: the same id named twice is refused. `api_base` and `git_base` default to GitHub's own |
 
 `timeout_secs` (1 to 300, default 60) is the wait for a response's head.
+
+`user_agent`, on an `http` upstream alone, is the `user-agent` of every call
+through it, an `http_route`'s and an `http_api`'s alike: for an API that wants
+a caller to say who it is, as `user_agent = "example-bot/1.0
+(+https://bot.example.com)"`. It is the operator's: not empty, no space at
+either end, visible ASCII and spaces only, at most 256 bytes, or the load
+refuses it (`upstreams.<name>.user_agent`). Without it the value is
+`hostside-gateway`. A caller's own `user-agent` is dropped as ever and
+`allow_headers` still refuses the name. The gateway does not tell the guest
+the value, but it is no secret: an API that repeats a request's headers in its
+answer shows it, so put no key in it. A
+Git call keeps its fixed `git/…`, a `github_app` upstream's calls keep
+`hostside-gateway`, and a trusted client's own `http` upstream has no such
+key (`not_allowed`).
 
 **How an upstream on a network is reached** (`H-15`; `crates/cap-gateway/src/outbound.rs`):
 
@@ -1760,7 +1774,7 @@ sandbox's own capability it says the definition is the client's.
 The guest's own `x-api-key` and `Authorization` are not on it, so they do
 not go on (the credential's header cannot be named in `allow_headers` at
 all), and neither does anything else the SDKs add (`x-stainless-*`, `x-app`,
-`user-agent`, which the gateway sets itself). Nothing the guest holds is
+`user-agent`, which the gateway sets itself: `hostside-gateway`, or the upstream's `user_agent`). Nothing the guest holds is
 the key: it needs a value of its own only because the CLI will not start
 without one.
 
@@ -2060,7 +2074,7 @@ request body, a cookie session):
 `allow_headers` is the caller's headers that go on; **no other does**
 (`listed_headers` in `crates/cap-gateway/src/plan.rs`: a loop over `allow_headers` copies
 those headers from the request into a new header map, and `User-Agent` is then
-set to `hostside-gateway`; the names `--check-config` refuses are
+set to the upstream's `user_agent` (`hostside-gateway` unless it names one); the names `--check-config` refuses are
 `never_forwarded` in `crates/cap-gateway/src/config.rs`). An ordinary header
 that is not on the list is left behind, and the call is made without it if
 the rest of the checks pass. Leaving it behind is not a refusal and is not

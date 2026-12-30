@@ -148,9 +148,9 @@ pub struct Asked<'a> {
     pub headers: &'a HeaderMap,
 }
 
-/// The caller's headers that go on, and the gateway's own `user-agent`: no other
-/// header of the caller's leaves.
-fn listed_headers(allow_headers: &[String], asked: &HeaderMap) -> HeaderMap {
+/// The caller's headers that go on, and the `user-agent` the upstream is called
+/// with: no other header of the caller's leaves.
+fn listed_headers(allow_headers: &[String], asked: &HeaderMap, agent: &HeaderValue) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for name in allow_headers {
         let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else { continue };
@@ -158,7 +158,7 @@ fn listed_headers(allow_headers: &[String], asked: &HeaderMap) -> HeaderMap {
             headers.append(name.clone(), v.clone());
         }
     }
-    headers.insert(USER_AGENT, HeaderValue::from_static("hostside-gateway"));
+    headers.insert(USER_AGENT, agent.clone());
     headers
 }
 
@@ -229,7 +229,7 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
             Ok(Plan {
                 dest: Dest::Http(Arc::clone(up)),
                 path_and_query: with_query(format!("{}{path}", up.target.base().prefix), asked.query),
-                headers: listed_headers(allow_headers, asked.headers),
+                headers: listed_headers(allow_headers, asked.headers, &up.user_agent),
                 whole: true,
                 push: None,
                 body: BodyRules::default(),
@@ -268,7 +268,8 @@ pub fn plan(net: &Net, upstreams: &BTreeMap<String, Upstream>, entry: &Capabilit
                     return Err(NOT_YOURS);
                 }
             }
-            let mut headers = listed_headers(allow_headers, asked.headers);
+            let agent = net.http.get(upstream).map_or(HeaderValue::from_static("hostside-gateway"), |up| up.user_agent.clone());
+            let mut headers = listed_headers(allow_headers, asked.headers, &agent);
             // A body under rules is judged as JSON, so it leaves as JSON: the type
             // is the gateway's word and not the caller's, or a caller could have an
             // upstream read as a form what was judged as an object.

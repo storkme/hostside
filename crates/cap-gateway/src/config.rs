@@ -206,6 +206,10 @@ pub enum Upstream {
         /// Roots that replace the public ones for this upstream.
         #[serde(default)]
         ca_file: Option<PathBuf>,
+        /// The `user-agent` every call to this upstream leaves with. Default:
+        /// `hostside-gateway`. The operator's alone: an own upstream has no such key.
+        #[serde(default)]
+        user_agent: Option<String>,
     },
     /// GitHub, as an App: a token is minted for each call's one repository
     /// with the capability's permissions and no others (`H-19`).
@@ -1447,7 +1451,7 @@ pub(crate) fn check_upstream(name: &str, up: &Upstream, listeners: &BTreeSet<&Pa
                 bad.push(Fault::menu(format!("upstreams.{name}.timeout_secs: 1 to 300")));
             }
         }
-        Upstream::Http { base, auth, timeout_secs, allow_private, ca_file } => {
+        Upstream::Http { base, auth, timeout_secs, allow_private, ca_file, user_agent } => {
             // The rules of an `http` upstream, where the menu and an own part's go through one
             // function: a rule added there cannot miss either.
             check_http_upstream(
@@ -1462,6 +1466,9 @@ pub(crate) fn check_upstream(name: &str, up: &Upstream, listeners: &BTreeSet<&Pa
                     credential_file: auth.as_ref().map(Auth::file),
                 },
             );
+            if let Some(agent) = user_agent {
+                check_user_agent(&mut bad, &format!("{at}.user_agent"), agent);
+            }
             // The menu's alone: an own upstream may not name roots at all (`own::NOT_ALLOWED`).
             if ca_file.as_ref().is_some_and(|p| !p.is_absolute()) {
                 bad.push(Fault::menu(format!("{at}.ca_file: not an absolute path")));
@@ -1809,6 +1816,19 @@ pub(crate) fn check_http_upstream(bad: &mut Vec<Fault>, name: &str, at: &str, up
         if !credential_header_ok(header) {
             bad.push(Fault::menu(format!("{at}.auth.header: {header:?} is not a header a credential goes in")));
         }
+    }
+}
+
+/// A `user_agent`: not empty, no space at either end, visible ASCII and spaces, at most 256 bytes.
+fn check_user_agent(bad: &mut Vec<Fault>, at: &str, agent: &str) {
+    if agent.is_empty() {
+        bad.push(Fault::menu(format!("{at}: not empty")));
+    } else if agent.starts_with(' ') || agent.ends_with(' ') {
+        bad.push(Fault::menu(format!("{at}: no space at either end")));
+    } else if !agent.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        bad.push(Fault::menu(format!("{at}: visible ASCII and spaces only")));
+    } else if agent.len() > 256 {
+        bad.push(Fault::menu(format!("{at}: at most 256 bytes")));
     }
 }
 
@@ -2503,6 +2523,21 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
     }
 
     #[test]
+    fn an_http_upstream_may_name_a_user_agent_of_visible_ascii_and_nothing_else() {
+        let http = |agent: &str| problems(&format!("[upstreams.api]\nkind = \"http\"\nbase = \"https://api.example.org\"\nuser_agent = {}\n", toml::Value::String(agent.into())));
+        assert_eq!(http("example-bot/1.0 (+https://bot.example.com)"), "");
+        assert_eq!(http(&"a".repeat(256)), "");
+        for (bad, why) in [("", "not empty"), (" bot", "no space"), ("bot ", "no space"), ("bot\tx", "visible ASCII"), ("bot\nx", "visible ASCII"), ("b\u{f6}t", "visible ASCII"), ("bot\u{7f}", "visible ASCII"), (&"a".repeat(257), "256 bytes")] {
+            let text = http(bad);
+            assert!(text.contains("upstreams.api.user_agent") && text.contains(why), "{bad:?}: {text}");
+        }
+        // Only an `http` upstream takes it.
+        for kind in ["kind = \"unix\"\nsocket = \"/run/t.sock\"", "kind = \"github_app\"\napp_id = 1\ninstallations = { a = 1 }\nprivate_key_file = \"/k\""] {
+            assert!(Config::parse(&format!("{BASE}\n[upstreams.api]\n{kind}\nuser_agent = \"x\"\n")).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn a_faults_debug_says_its_word_and_never_its_message() {
         // A message quotes the definition, as the operator's own text that `--check-config` says it.
         // An own part's message would quote a client's (proposal 0013, `H-60`), and that path takes
@@ -2514,6 +2549,7 @@ ceiling = { per_day = 10, concurrent = 1, body_max_bytes = 65536, response_max_b
                 timeout_secs: 60,
                 allow_private: false,
                 ca_file: None,
+                user_agent: None,
             }
         };
         let faults = check_upstream("api", &with_header("x_internal_key!"), &BTreeSet::new());

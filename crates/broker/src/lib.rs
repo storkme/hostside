@@ -2884,12 +2884,21 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         let a = app.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(Duration::from_secs(a.cfg.sweep.interval_secs));
+            every.tick().await; // the first tick is immediate: sweep at start
             loop {
-                every.tick().await; // the first tick is immediate: sweep at start
                 // A pass in a task of its own: one that panics costs that pass, not the sweep.
                 let b = a.clone();
-                if let Err(e) = tokio::spawn(async move { sweep::run(&b, now()).await }).await {
+                let away = tokio::spawn(async move { sweep::timed(&b, now()).await }).await.unwrap_or_else(|e| {
                     error!(error = %e, "a sweep pass failed; the next runs at its time");
+                    vec![]
+                });
+                // Only between two passes, and in this task: the next pass's time drops the looks,
+                // one in flight too, so none holds a pass up or notes what is older than a pass's.
+                let looks = futures_util::future::join_all(away.iter().map(|name| sweep::look_early(&a, name)));
+                tokio::select! {
+                    biased;
+                    _ = every.tick() => {}
+                    _ = async { looks.await; std::future::pending::<()>().await } => {}
                 }
             }
         });

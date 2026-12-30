@@ -4276,7 +4276,15 @@ reading of that runner's current image, which an environment's `stale` is
 read against (*Environments*, *Stale*). Each health that answers replaces
 the reading, with none when it carries no `image`; one that does not answer
 leaves the last reading as it was. A broker that starts has none until its
-first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network`
+first pass. A pass that finds a runner's health unanswered, the start's too,
+is followed by early reads of that runner's health alone, until the next pass:
+2 s after, then 4 s after that one began, and so on, doubling, each given as
+long to answer as the wait before it (and no longer than any call to the runner,
+180 s). The first that answers replaces the
+reading, all but `host_cpu_wait_percent`, which only a pass reads, and ends them.
+So a runner that comes up soon after a pass, as at a host's boot, has its `arch`
+and `base` in the status within seconds. They log nothing, do nothing else a
+pass does, and the next pass, which comes at its time, ends one still waiting. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network`
 (*Idle*).
 
 | condition | action | notice |

@@ -337,16 +337,47 @@ fn act(app: &App, action: &str) {
 
 /// One pass. `now` is a parameter so tests can move time.
 pub async fn run(app: &Arc<App>, now: i64) {
+    timed(app, now).await;
+}
+
+/// One pass, and the runners that gave no health in it, for the early looks at them ([`look_early`]).
+pub(crate) async fn timed(app: &Arc<App>, now: i64) -> Vec<String> {
     let began = std::time::Instant::now();
-    pass(app, now).await;
+    let away = pass(app, now).await;
     // The pass ended: when (the wall clock's, not `now`, which a test may
     // have moved) and how long it took. A pass that never ends moves
     // neither, which is what a rule on the timestamp's age is for.
     app.metrics.observe_new("hostside_sweep_seconds", &[], &crate::SWEEP_BUCKETS, began.elapsed().as_secs_f64());
     app.metrics.set("hostside_sweep_last_end_timestamp_seconds", &[], crate::now());
+    away
 }
 
-async fn pass(app: &Arc<App>, now: i64) {
+/// Early looks at a runner the last pass found away, until the next: its health alone is read
+/// [`LOOK_FIRST`] after, then twice as long after that read began, and so on, each read given as
+/// long as the wait before it. The first that answers is noted and ends them, so `arch` and `base`
+/// in the status come soon after the runner is up. They are no pass: nothing else a pass does is
+/// done, and nothing is logged.
+pub(crate) async fn look_early(app: &App, name: &str) {
+    let Some(r) = app.runners_map().get(name) else { return };
+    let mut wait = LOOK_FIRST;
+    tokio::time::sleep(wait).await;
+    loop {
+        let began = tokio::time::Instant::now();
+        if let Ok(Ok(mut h)) = tokio::time::timeout(wait, r.health()).await {
+            // How busy the host is stays a pass's to say (`App::host_cpu_wait`).
+            h.host_cpu_wait_percent = None;
+            app.note_health(name, &h);
+            return;
+        }
+        wait *= 2;
+        tokio::time::sleep_until(began + wait).await;
+    }
+}
+
+/// The wait before the first early look at a runner a pass found away.
+const LOOK_FIRST: Duration = Duration::from_secs(2);
+
+async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
     // The private audit keeps audit.retention_days (ADR-0009).
     app.prune_audit(now);
     // A truncate of the write-ahead log owed since an env was cleared while a reader held it.
@@ -411,6 +442,7 @@ async fn pass(app: &Arc<App>, now: i64) {
     persistent(app, now, &returned).await;
     reclaim_disk(app, now, &healths, &freed, &listed, &returned).await;
     notices(app, now);
+    app.runners_map().keys().filter(|n| !healths.contains_key(*n)).cloned().collect()
 }
 
 /// The revokes still owed, from the start (`control::revoke_at_start`) or an operator's that

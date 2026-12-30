@@ -377,6 +377,9 @@ pub struct Fake {
     /// The next runner request whose `"<METHOD> <path> <body>"` contains the
     /// key answers with this status and body (the others are served).
     pub fail_on: Option<(String, u16, Value)>,
+    /// Set: every request is recorded and refused `unavailable` (503), as a runner that is not
+    /// there answers nothing the broker can read.
+    pub away: bool,
     /// A request whose `"<METHOD> <path>?<query> <body>"` contains the key is
     /// applied at once but answered this many ms later.
     pub delay: Vec<(String, u64)>,
@@ -630,6 +633,7 @@ impl Default for Fake {
             fail_next: None,
             fail_next_raw: None,
             fail_on: None,
+            away: false,
             delay: vec![],
             end_before: None,
             lose_reply: None,
@@ -1400,6 +1404,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
         let mut g = f.lock().unwrap();
         g.tick();
         record(&mut g, &method, &uri, &headers, &body);
+        if g.away {
+            return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"code": "unavailable"}}))).into_response());
+        }
         let key = format!("{method} {} {}", uri.path(), String::from_utf8_lossy(&body));
         if g.fail_on.as_ref().is_some_and(|(k, _, _)| key.contains(k.as_str())) {
             let (_, st, b) = g.fail_on.take().unwrap();

@@ -3161,3 +3161,165 @@ async fn the_health_after_a_reclaim_is_the_image_read() {
     let r = h.call("chatbot-b", "GET", "/v1/environments/kept", None).await;
     assert_eq!((r.json()["base"].clone(), r.json()["stale"].clone()), (json!(a), json!(true)), "{}", String::from_utf8_lossy(&r.body));
 }
+
+/// A broker whose sweep runs on its own every `interval` seconds, on the paused clock. The runner names an
+/// architecture and an image; it is `away` from before the first pass if asked (the pass is
+/// spawned and runs when the test first waits, on this runtime's one thread).
+async fn start_swept(away: bool, interval: u64) -> H {
+    let h = start_with(|s| s.replace("interval_secs = 0", &format!("interval_secs = {interval}"))).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.arch = Some("x86_64".into());
+        f.image = Some("sha256:abc".into());
+        f.away = away;
+    }
+    h
+}
+
+async fn status_arch(h: &H) -> Value {
+    h.call("assistant", "GET", "/v1/status", None).await.json()["arch"].clone()
+}
+
+/// Steps the paused clock by 100 ms until `done`, with the real time bounded; the runner's
+/// answers come over real sockets, so each step yields.
+async fn step_until(limit: Duration, mut done: impl FnMut() -> bool) {
+    let real = std::time::Instant::now();
+    let mut stepped = Duration::ZERO;
+    while !done() {
+        assert!(real.elapsed() < Duration::from_secs(20) && stepped <= limit, "not done within {limit:?} of the clock");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        stepped += Duration::from_millis(100);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runner_away_at_the_start_has_its_arch_and_base_in_the_status_within_seconds() {
+    let h = start_swept(true, 30).await;
+    let health = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    let lists = |h: &H| h.reqs_to("GET", "/v1/vms").len();
+    step_until(Duration::from_secs(1), || lists(&h) >= 1).await;
+    assert_eq!(status_arch(&h).await, Value::Null, "away: no reading");
+    h.fake.lock().unwrap().away = false;
+    step_until(Duration::from_secs(10), || health(&h) >= 1).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    // Not an interval later: the early look read the health, and a pass did not.
+    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    assert_eq!((s["arch"].as_str(), s["base"].as_str()), (Some("x86_64"), Some("sha256:abc")), "{s}");
+    assert_eq!(h.reqs_to("GET", "/v1/vms").len(), 1, "only the first pass listed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_early_looks_at_a_runner_away_back_off_until_the_next_pass() {
+    let h = start_swept(true, 30).await;
+    let health = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    let passes = |h: &H| h.reqs_to("GET", "/v1/vms").len();
+    let began = tokio::time::Instant::now();
+    let mut looks = vec![];
+    step_until(Duration::from_secs(100), || {
+        if health(&h) > looks.len() {
+            looks.push(began.elapsed().as_secs_f64());
+        }
+        passes(&h) >= 4
+    })
+    .await;
+    // 2, 4 and 8 s apart after each pass; the next would come with the pass 30 s on.
+    let at: Vec<i64> = looks.iter().map(|s| s.round() as i64).collect();
+    assert_eq!(at, [2, 6, 14, 32, 36, 44, 62, 66, 74], "{looks:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_host_makes_one_pass_an_interval_and_no_early_look() {
+    let h = start_swept(false, 30).await;
+    let passes = |h: &H| h.reqs_to("GET", "/v1/vms").len();
+    step_until(Duration::from_secs(100), || passes(&h) >= 4).await;
+    assert_eq!(passes(&h), 4, "0, 30, 60 and 90 s");
+    assert_eq!(h.reqs_to("GET", "/v1/health").len(), 4, "a health to each pass and none besides");
+}
+
+/// An early look whose runner takes the call and says nothing holds up no pass, and is given up in
+/// time for the next look, which finds the runner answering.
+#[tokio::test(start_paused = true)]
+async fn an_early_look_that_hangs_holds_up_no_pass_and_no_later_look() {
+    let h = start_swept(true, 30).await;
+    let passes = |h: &H| h.reqs_to("GET", "/v1/vms").len();
+    let health = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    step_until(Duration::from_secs(1), || passes(&h) >= 1).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.away = false;
+        f.delay.push(("GET /v1/health".into(), 600_000));
+    }
+    let began = tokio::time::Instant::now();
+    step_until(Duration::from_secs(10), || health(&h) >= 1).await;
+    h.fake.lock().unwrap().delay.clear();
+    // 4 s after the first began, not after it was given up.
+    step_until(Duration::from_secs(5), || health(&h) >= 2).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(status_arch(&h).await, json!("x86_64"));
+    assert_eq!(passes(&h), 1, "no pass has come yet");
+    step_until(Duration::from_secs(40), || passes(&h) >= 2).await;
+    assert!(began.elapsed() < Duration::from_secs(31), "{:?}", began.elapsed());
+}
+
+/// A runner that went away, came back and went away again is looked at early again.
+#[tokio::test(start_paused = true)]
+async fn a_runner_away_a_second_time_is_looked_at_early_again() {
+    let h = start_swept(true, 30).await;
+    let passes = |h: &H| h.reqs_to("GET", "/v1/vms").len();
+    let health = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    step_until(Duration::from_secs(1), || passes(&h) >= 1).await;
+    h.fake.lock().unwrap().away = false;
+    // The look at 2 s answers; the pass at 30 finds the runner there and reads its health.
+    step_until(Duration::from_secs(40), || passes(&h) >= 2 && health(&h) >= 2).await;
+    h.fake.lock().unwrap().away = true;
+    step_until(Duration::from_secs(40), || passes(&h) >= 3).await;
+    let before = health(&h);
+    step_until(Duration::from_secs(5), || health(&h) > before).await;
+}
+
+/// An early look still waiting for its answer when a pass reads the runner's health: the answer is
+/// the older of the two, and is not noted.
+#[tokio::test(start_paused = true)]
+async fn an_early_look_answered_after_a_pass_does_not_replace_its_reading() {
+    // Looks at 2 and 6 s, the second given 4 s to answer; a pass at 7.
+    let h = start_swept(true, 7).await;
+    let health = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    step_until(Duration::from_secs(4), || health(&h) >= 1).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.away = false;
+        f.delay.push(("GET /v1/health".into(), 3_000));
+    }
+    step_until(Duration::from_secs(6), || health(&h) >= 2).await;
+    {
+        let mut f = h.fake.lock().unwrap();
+        f.delay.clear();
+        f.image = Some("sha256:new".into());
+    }
+    step_until(Duration::from_secs(2), || health(&h) >= 3).await;
+    let began = tokio::time::Instant::now();
+    step_until(Duration::from_secs(5), || began.elapsed() >= Duration::from_secs(4)).await;
+    let s = h.call("assistant", "GET", "/v1/status", None).await.json();
+    assert_eq!(s["base"], "sha256:new", "{s}");
+}
+
+/// A pass that finds the runner there ends the looks still to come.
+#[tokio::test(start_paused = true)]
+async fn a_pass_that_finds_the_runner_there_ends_its_early_looks() {
+    // A look at 2 s and the next due at 6; a pass at 5.
+    let h = start_swept(true, 5).await;
+    let passes = |h: &H| h.reqs_to("GET", "/v1/vms").len();
+    let health = |h: &H| h.reqs_to("GET", "/v1/health").len();
+    step_until(Duration::from_secs(4), || health(&h) >= 1).await;
+    h.fake.lock().unwrap().away = false;
+    step_until(Duration::from_secs(5), || passes(&h) >= 2 && health(&h) >= 2).await;
+    let began = tokio::time::Instant::now();
+    step_until(Duration::from_secs(4), || began.elapsed() >= Duration::from_secs(3)).await;
+    assert_eq!((passes(&h), health(&h)), (2, 2), "no read between the passes at 5 and 10 s");
+}

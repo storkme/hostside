@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     net_grants       TEXT,            -- named network grants (proposal 0019): JSON object, name to {profiles, allow, until (unix ms or null), warned}; NULL for none
     timeout_none     INTEGER NOT NULL DEFAULT 0, -- 1: the stored session length is none, a session with no end; read only where timeout_ms is NULL
     no_end_sid       TEXT,            -- the session whose runner said it has no end (its deadline_ms is none); of any other session it says nothing
+    cpu_charged_sid  TEXT,            -- the session cpu_charged_ms is of; NULL before any charge
+    cpu_charged_ms   INTEGER,         -- active CPU ms of that session already in the ledger, at the sweep's charges and its end (SPEC.md, *Budgets and caps*)
     UNIQUE(agent, name)
 );
 -- Outlives every sandbox and every retention policy. Only generated names
@@ -226,6 +228,11 @@ const ADDED: &[(&str, &str, &str)] = &[
     // from before reads neither column: it sees such a row's timeout_ms and expires_ms, both NULL.
     ("sandboxes", "timeout_none", "INTEGER NOT NULL DEFAULT 0"),
     ("sandboxes", "no_end_sid", "TEXT"),
+    // The CPU already charged to a session, and which session that is: a figure of another
+    // session reads as none, so a session started by a broker from before (or one that went
+    // back to it) is charged from 0.
+    ("sandboxes", "cpu_charged_sid", "TEXT"),
+    ("sandboxes", "cpu_charged_ms", "INTEGER"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -2125,6 +2132,49 @@ impl Db {
         Ok(total)
     }
 
+    /// Charges session `sid` of sandbox `id` up to `total_ms` of active CPU in all, in the
+    /// caller's transaction: what is over the CPU already charged to that session goes into
+    /// `client`'s row for `day`, and the row then holds `total_ms` as charged. A figure no
+    /// higher charges nothing and takes nothing back. A row whose figure is another session's
+    /// (one before, or one a broker from before this ran) has charged none of this one. The ms
+    /// charged now.
+    pub fn charge_cpu(&self, id: i64, sid: &str, client: &str, day: &str, total_ms: i64) -> rusqlite::Result<i64> {
+        let charged: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(cpu_charged_ms, 0) FROM sandboxes WHERE id = ?1 AND cpu_charged_sid = ?2",
+                params![id, sid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let more = total_ms - charged;
+        if more <= 0 {
+            return Ok(0);
+        }
+        self.add_usage(client, day, more)?;
+        self.conn.execute(
+            "UPDATE sandboxes SET cpu_charged_sid = ?2, cpu_charged_ms = ?3 WHERE id = ?1",
+            params![id, sid, total_ms],
+        )?;
+        Ok(more)
+    }
+
+    /// [`Db::charge_cpu`] for the sweep, of a session that runs: only while the row still runs
+    /// `sid`, judged in the same transaction as the charge, so one that has ended since (its end
+    /// charges the rest) or runs another session is charged nothing.
+    pub fn charge_running(&self, id: i64, sid: &str, client: &str, day: &str, total_ms: i64) -> rusqlite::Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let runs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = ?1 AND session_id = ?2 AND status = 'running')",
+            params![id, sid],
+            |r| r.get(0),
+        )?;
+        let charged = if runs { self.charge_cpu(id, sid, client, day, total_ms)? } else { 0 };
+        tx.commit()?;
+        Ok(charged)
+    }
+
     pub fn add_usage(&self, client: &str, day: &str, ms: i64) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT INTO usage (agent, day, cpu_ms) VALUES (?1, ?2, ?3)
@@ -2392,6 +2442,32 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         for (table, column, kind) in &columns {
             assert!(matches!(kind.as_str(), "INTEGER" | "TEXT" | "REAL" | "BLOB"), "{table}.{column}: {kind:?}");
         }
+    }
+
+    /// A database from before the charged figure opens with none: its running session is
+    /// charged from 0, and each session by its own figure alone.
+    #[test]
+    fn a_session_is_charged_past_its_own_figure_alone() {
+        let dir = std::env::temp_dir().join(format!("sbx-charged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
+        let db = Db::open(&path).unwrap();
+        let id = db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().id;
+        let charge = |sid: &str, ms: i64| db.charge_running(id, sid, "assistant", "2026-12-30", ms).unwrap();
+        assert_eq!(charge("sbx_1", 500), 500, "a session from before: from 0");
+        assert_eq!(charge("sbx_1", 400), 0, "lower: nothing, and nothing back");
+        assert_eq!(charge("sbx_1", 700), 200);
+        assert_eq!(charge("s-2", 300), 0, "not the session the row runs");
+        db.conn.execute("UPDATE sandboxes SET session_id = 's-2' WHERE id = ?1", [id]).unwrap();
+        assert_eq!(charge("s-2", 300), 300, "the session before's figure is not this one's");
+        db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", [id]).unwrap();
+        assert_eq!(charge("s-2", 900), 0, "ended: its end charges the rest");
+        assert_eq!(db.charge_cpu(id, "s-2", "assistant", "2026-12-31", 900).unwrap(), 600, "as it does");
+        assert_eq!((db.usage(&["assistant"], "2026-12-30").unwrap(), db.usage(&["assistant"], "2026-12-31").unwrap()), (1000, 600));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

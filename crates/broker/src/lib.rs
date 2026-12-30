@@ -287,7 +287,7 @@ pub(crate) struct Ended {
     client: String,
     refused: Vec<(&'static str, i64)>,
     cap_refused: Vec<(&'static str, i64)>,
-    /// The session's CPU was not charged, its usage not known (HS-230): counted in
+    /// The session's CPU was not charged past the sweep's last charge, its end's figure not known (HS-230): counted in
     /// `hostside_usage_lost_total` here, so only once the transaction committed.
     usage_lost: bool,
 }
@@ -1199,7 +1199,8 @@ impl App {
         Ok(())
     }
 
-    /// The cap group's active-CPU caps, against the ledger of ended sessions.
+    /// The cap group's active-CPU caps, against the ledger: ended sessions, and running ones up to
+    /// the sweep's last charge.
     pub(crate) fn check_cpu(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
         let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
@@ -1252,7 +1253,7 @@ impl App {
     }
 
     /// A session's end, ledgered once (the lock is held): its CPU into the
-    /// ledger; its audit row, with its usage and the names its proxy granted
+    /// ledger, less what the sweep charged while it ran; its audit row, with its usage and the names its proxy granted
     /// and refused (ADR-0009); those refusals counted by word in
     /// `hostside_proxy_refusals_total`; and the same names and caps, as the
     /// row's `network`, for its own client to read once the sandbox is gone
@@ -1268,7 +1269,7 @@ impl App {
     /// themselves were lost) and `connections_capped: true` when attempts were omitted; each
     /// left out when false. It says `usage_lost: true` when its end came with no CPU figure
     /// (no usage at all, or a CPU the runner never read), so its CPU is not known and nothing
-    /// was charged for it, never an estimate (HS-230);
+    /// was charged for it past what the sweep charged while it ran, never an estimate (HS-230);
     /// left out when false. A failure is given back, so the caller's transaction is not
     /// committed: the end is retried, never recorded half. The metrics to count are given
     /// back to be counted once it is (`hostside_usage_lost_total` with the refusals,
@@ -1285,17 +1286,24 @@ impl App {
         let end = guest.and_then(|g| g.last_end.as_ref());
         let usage = end.and_then(|e| e.usage.as_ref());
         // HS-230: a CPU the end does not name is not known, so it is not charged, and no
-        // estimate stands in for it: the session is free against `cpu_day` and `cpu_month`,
-        // and said so — the row's `usage_lost` below, and `hostside_usage_lost_total` once
-        // this transaction has committed. An end whose usage exists is charged what it
-        // reads, whatever else went with it: the runner reads the guest's cgroup at the end
+        // estimate stands in for it: what the sweep had not charged of the session while it
+        // ran (all of it, when nothing was) is free against `cpu_day` and `cpu_month`, and
+        // said so — the row's `usage_lost` below, and `hostside_usage_lost_total` once
+        // this transaction has committed. An end whose usage exists is charged up to what
+        // it reads, whatever else went with it: the runner reads the guest's cgroup at the end
         // and samples it every few seconds while it runs, so a figure that arrives is a
         // reading even where the network counts were lost (a `runner_restart` end's is the
         // last one sampled, partial at worst). A session it never read has none (HS-253).
+        // The sweep may have charged the session part of it while it ran: the end charges the
+        // rest, today, by the same rule (`Db::charge_cpu`), in this transaction, so a retried or
+        // repeated end, or a sweep beside it, never charges a millisecond twice. An end with no
+        // figure charges nothing more, and what was charged stays.
         let cpu_ms = usage.and_then(|u| u.cpu_usec).map(|c| c / 1000);
         match cpu_ms {
-            Some(ms) => db.add_usage(&row.client, &day(now()), ms)?,
-            None => warn!(client = %row.client, sandbox = %row.name, "an ended session whose CPU is not known; not charged"),
+            Some(ms) => {
+                db.charge_cpu(row.id, sid, &row.client, &day(now()), ms)?;
+            }
+            None => warn!(client = %row.client, sandbox = %row.name, "an ended session whose CPU is not known; not charged past the sweep's last charge"),
         }
         let (names, refused) = audit::names(usage.map_or(&Value::Null, |u| &u.names));
         let (caps, cap_refused) = audit::caps(usage.map_or(&Value::Null, |u| &u.caps));
@@ -3005,7 +3013,7 @@ mod tests {
             disk_size_bytes: 1, disk_used_bytes: 1, started_ms: None, deadline_ms: None,
             boot_ms: None, work: None,
             last_end: reason.map(|r| super::runner::LastEnd { reason: r.into(), at_ms: 0, usage: None }),
-            image: None, sealed: false, audit_connections: false, stop_failed: false,
+            last_cpu_usec: None, image: None, sealed: false, audit_connections: false, stop_failed: false,
         };
         assert_eq!(runner_word("deadline"), Some(stopped::TIMEOUT));
         assert_eq!(runner_word("killed"), Some(stopped::CRASH));
@@ -3067,7 +3075,7 @@ mod tests {
             disk_size_bytes: 1, disk_used_bytes: 1, started_ms: None, deadline_ms: None,
             boot_ms: None, work: None,
             last_end: Some(super::runner::LastEnd { reason: "deadline".into(), at_ms: 0, usage: None }),
-            image: None, sealed: false, audit_connections: false, stop_failed: false,
+            last_cpu_usec: None, image: None, sealed: false, audit_connections: false, stop_failed: false,
         };
         assert_eq!(super::App::end_reason(super::end::HALT, Some(&guest)), super::end::TIMEOUT);
         let mut oom = guest.clone();

@@ -142,9 +142,12 @@ impl Metrics {
 }
 
 /// What a family's `# HELP` line says, where it has one. The runner's gauges have one each:
-/// they come from the broker's sweep, never from a scrape, so they can be one sweep old.
+/// they come from the broker's sweep, never from a scrape, so they can be one sweep old. So do
+/// the two that say what the CPU ledger holds and what it lacks.
 fn help(family: &str) -> Option<&'static str> {
     Some(match family {
+        "hostside_cpu_ms_month" => "The client's active CPU ms this UTC month in the ledger: its ended sessions, and its running ones up to the sweep's last charge. From the last sweep: up to one sweep old.",
+        "hostside_usage_lost_total" => "Sessions whose end gave no CPU figure (or whose guest the runner no longer had): what each used after the sweep's last charge of it, all of it when none, is not in the ledger.",
         "hostside_runner_up" => "1 when the runner answered the last sweep's health and list, else 0. From the last sweep: up to one sweep old.",
         "hostside_runner_slots_free" => "The runner's slots_free at the last sweep: guests it could start then. Up to one sweep old.",
         "hostside_runner_guests_running" => "The guests the runner's list showed not stopped at the last sweep. Up to one sweep old.",
@@ -174,6 +177,16 @@ mod tests {
              # TYPE hostside_waiting_calls gauge\n\
              hostside_waiting_calls 0\n"
         );
+    }
+
+    #[test]
+    fn the_cpu_ledgers_gauge_and_its_lost_usage_say_what_they_count() {
+        let m = Metrics::default();
+        m.set("hostside_cpu_ms_month", &[("client", "a")], 1);
+        m.add("hostside_usage_lost_total", &[], 0);
+        let text = m.render();
+        assert!(text.contains("# HELP hostside_cpu_ms_month The client's active CPU ms this UTC month in the ledger: its ended sessions, and its running ones up to the sweep's last charge."), "{text}");
+        assert!(text.contains("# HELP hostside_usage_lost_total Sessions whose end gave no CPU figure"), "{text}");
     }
 
     #[test]

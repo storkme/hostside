@@ -1091,7 +1091,9 @@ the key has none of the three and every key below, as before.
   the profile's own `open_secs`, else `[sweep] network_open_secs`. A sandbox on a list of
   profiles is held to the smallest of its members' limits. The key is the client's configured profiles alone:
   nothing of a trusted client's own hosts. A broker from before it sends no key.
-- `usage.cpu_ms` is this client's usage this UTC month, and `group_*` is its
+- `usage.cpu_ms` is this client's usage this UTC month, as the ledger holds
+  it: its ended sessions, and its running ones up to the sweep's last charge
+  (*Budgets and caps*); `group_cpu_ms_today` is the group's this UTC day. `group_*` is its
   budget's (`cap_group` names it: the client's `budget`, or `null` when it
   has none, since 2026-12-06, and it then shares no cap with any other
   client; `budget` is beside `cap_group` since the same date, the same
@@ -4006,28 +4008,65 @@ error.
   otherwise empty host (`vcpus_max`, `mem_mib_max`, `disk_mib_max`, one
   guest over the whole memory budget, or one disk over `disks_max_bytes`) is
   `broker_bad_request` (*Refusals*).
-- The ledger sums each ended session's CPU: the runner's
-  `last_end.usage.cpu_usec / 1000`, read from the stop's answer (or the
-  sweep's list, for a session that ended on its own). A session whose end
-  came with no usage, or with a `cpu_usec` of null (the runner never read its
-  CPU, HS-253), is charged nothing, and no estimate stands in for it
-  (HS-230): it is free against the caps below, its audit row says
-  `usage_lost: true`, and `hostside_usage_lost_total` counts it, as it
-  counts a running sandbox whose guest its runner no longer has — charged
-  nothing either, its end recorded by no ledger entry at all (*Metrics*;
-  how an operator sees it). A session whose end names a figure is charged
-  that figure, even where its network counts were lost with it (a
+- The ledger holds each session's active CPU on the UTC day it was used,
+  in two parts (since 2026-12-30; before, all of it on the day it ended):
+  - **While it runs**, each sweep charges a running session's CPU since its
+    last charge to its client's row for the day of the pass: the guest's
+    `last_cpu_usec / 1000` in the sweep's own `GET /v1/vms` (the runner
+    samples it every 5 s, docs/runner.md, *The guest object*), less what
+    the session was charged already. No call is made for it. A session that
+    runs past midnight is charged on both days. A guest without the figure
+    (none read yet, or a runner from before it) is not charged by the sweep.
+  - **At its end**, the rest: the runner's `last_end.usage.cpu_usec / 1000`,
+    read from the stop's answer (or the sweep's list, for a session that
+    ended on its own), less what the sweep charged, on the day of the end.
+    With no sweep (`[sweep] interval_secs = 0`), or a runner that gives no
+    figure while a guest runs, that is all of it, as before.
+
+  What a session was charged is kept on its row with the session it is of,
+  written in the same transaction as the ledger's entry, so each session is
+  charged its whole CPU once, whatever happens between: a broker that
+  restarts or dies at any point, a sweep beside an end, an end recorded twice,
+  a lost boot settled later, a stray's end. A new session is charged from 0
+  (a copy or an import is a new sandbox, and starts from 0 too). A figure no
+  higher than what was charged charges nothing and takes nothing back. The
+  sweep charges only a session its row still runs, judged with the charge, and
+  only the session the row ran before the pass read its lists, so a figure
+  that arrives late is never charged after the end or to the next session.
+  The audit's `session` row and a stop's answer still give the session's
+  whole CPU.
+- A session whose end came with no usage, or with a `cpu_usec` of null (the
+  runner never read its CPU, HS-253), is charged nothing more than the sweep
+  charged while it ran, and no estimate stands in for the rest (HS-230):
+  what it used after the last charge (all of it, when nothing was charged) is
+  free against the caps below. Its audit row says `usage_lost: true`, and
+  `hostside_usage_lost_total` counts it, as it counts a running sandbox whose
+  guest its runner no longer has — charged nothing more either, its end
+  recorded by no ledger entry at all (*Metrics*; how an operator sees it). Both
+  mean the same: the session's end gave no CPU figure, so the ledger lacks what
+  it used after the sweep's last charge of it. A session whose end names a figure is charged
+  up to that figure, even where its network counts were lost with it (a
   `runner_restart` end of a runner that was killed names the last figure it sampled,
   if there was one).
+- **Going back to a broker from before 2026-12-30** keeps the ledger as it is,
+  and that broker charges a session's whole CPU at its end. A session that was
+  running when the broker went back is charged twice for what the newer broker's
+  sweeps had charged of it (at most its CPU up to the last pass before the
+  switch); every other session once. A newer broker that comes back reads a
+  figure kept for another session as none, so a session started under the older
+  one is charged from 0.
 - **Caps are checked at create, resume and cmd** against the ledger. When a
   cap is reached, those calls are refused with `broker_quota`.
-  - The runner reports usage only when a session ends, so the ledger holds
-    ended sessions only.
+  - The ledger holds ended sessions and running ones up to the sweep's last
+    charge, so up to one sweep behind (none of a running session's, with no
+    sweep). A running sandbox's own CPU counts once charged: a long session
+    may find its next command refused for a cap its own work reached.
   - There are no mid-run quota stops. A running session's overrun is bounded
     by `timeout_max_ms`, which caps a session's whole lifetime, extends
     included (see *Limits*). For a trusted client with no `timeout_max_ms`,
     the runner's `max_lifetime_secs` bounds it (*Trusted clients*). A session
-    with no end has no such bound: its usage is charged when it ends.
+    with no end has no such bound: its CPU is charged as it runs, and its
+    client's caps judge its next command as any other's.
 
 ### Trusted clients
 
@@ -4357,7 +4396,8 @@ pass does, and the next pass, which comes at its time, ends one still waiting. B
 | on a runner, not in the table, and NOT of this database's tag (another broker's, a fresh database's, a hand-run guest) | log once; never delete | none; metric (`hostside_foreign_sandboxes`) |
 | in the table but gone from its runner | mark gone | `stopped` (reason `sweep`) |
 | an environment whose disk its runner, which answered, does not list | a candidate only (*Environments*, *A disk gone*): its client's environments lock whole, waiting at most 30 s, else the next pass; read again, nothing unless its `build` is the one chosen; then `GET /v1/vms/{id}` of its disk, and only a `not_found` removes the environment (any other answer, or none, leaves it) | `environment_deleted` (reason `sweep`) |
-| running in the table, but the runner has it stopped (its deadline, a crash, the host's OOM killer, the grace run out, the runner's restart) | ledger its `last_end.usage`; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`), `out_of_memory` (`out_of_memory`) or `host_restart` (`runner_restart`) |
+| running in the table, and the runner's list gives its guest's `last_cpu_usec` | charge its CPU since its last charge to today's row (*Budgets and caps*); never stopped for a cap | none |
+| running in the table, but the runner has it stopped (its deadline, a crash, the host's OOM killer, the grace run out, the runner's restart) | ledger its `last_end.usage`, less what the sweep charged; mark stopped; its running commands lost | `stopped`, reason `timeout` (`deadline`), `crash` (`crash`, `killed`), `out_of_memory` (`out_of_memory`) or `host_restart` (`runner_restart`) |
 | the broker's own row (stopped, or not live at all), but the runner runs its guest: a resume or create whose answer was never recorded | stop it and record its usage; a stopped row keeps it as its last session | none; metric |
 | stopped with a boot the broker asked for and never heard back about (`boot_asked_ms`), whose guest its runner has stopped | record its end as a stray's (its usage ledgered, its `session` audit row), once — an end the runner has none of (a stopped guest never gains one it does not have) recorded as the lost usage `hostside_usage_lost_total` counts, so nothing waits for ever; a boot that never got as far as running records nothing, and only the mark is cleared. A resume of the row, a delete of it, and a `PUT /v1/environments/{name}` of it (settled just before its seal, *Environments*) settle the mark first, the same way, stopping the guest if it still runs; a resume or a `PUT` that cannot settle it yet is refused (the resume as its start would be, the `PUT` as its seal's `conflict`); the mark and the end it waits for are written together or not at all | none; metric |
 | idle 10 min (*Idle*: no broker call open, no running command, and no network count risen since the sweep's last look) | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
@@ -4760,8 +4800,11 @@ notice is its own business.
   before step 3 is `lost`.
 - `events`: time, client, op, sandbox, HTTP status, exit code, bytes in and
   out. **Never content.**
-- `usage`: per client per UTC day, active CPU ms, from ended sessions. Months
-  are sums of days.
+- `usage`: per client per UTC day, active CPU ms: running sessions' as the
+  sweep charges it, and the rest at each end (*Budgets and caps*). Months
+  are sums of days. A sandbox's row keeps `cpu_charged_sid` and
+  `cpu_charged_ms`: the session last charged, and how much of its CPU is in
+  the ledger.
 - `notices`: id, client, created, acked, JSON body.
 - `environments` (*Environments*): one row per environment, unique by
   `client` and `name`: its `runner` and `vm_id` (the sealed guest that is its
@@ -5023,7 +5066,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `release` | `by: "control"`: the operator cleared a hold (written only if it was held) |
 | `resume` | `was`, `task` when the resume gave one, `profiles` and `profile` by the key rule (the ones it runs under: `deny-all` for a profile since removed or a stored list that now counts as `deny-all`), `allow`, the names it runs under, when it has any, `disk_mb` (a growth, if any); `grants` (the names) when the resume named grants; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); a resume of a trusted client with no `widen`, with grants or scopes wider than the stored ones, has `widened: true` |
 | `delete` | `was` |
-| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-230: an end that came with no usage, or whose CPU the runner never read (HS-253), also has `usage_lost: true` — its CPU is not known, so nothing was charged for it, and no estimate stands in (*Budgets and caps*) — while `counts_lost` keeps its own meaning, the session's network counts; each key is left out when false. A guest its runner no longer has gets no `session` row at all, and its lost usage is counted in `hostside_usage_lost_total` alone (*Metrics*). HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
+| `session` | one per session whose end is ledgered (any end: a stop, a delete, the sweep's, a deadline or a crash it saw): `session`, `end` (the word of `hostside_guest_ends_total`), `runner_reason`, `usage` (as the stop's answer has it), `names`: the hostnames its proxy granted and refused, and `caps`: per-grant `{"granted": n, "refused": {"<word>": n}}` counters from the runner, each bounded to 256 names plus `"(others)"` (docs/runner.md, *The library*), and to 20 KiB (`names`) and 8 KiB (`caps`) of JSON: a list over that keeps the entries something was granted under first, then the refused-only ones while they fit, and adds the counts of the rest to `"(others)"`, so a guest that makes its proxy refuse many long names shortens that list and nothing else of the row. A session whose counts the host lost (*The network counts*), or whose end came with no usage, has `counts_lost: true` in place of `names` and `caps`, never a session that asked for nothing; HS-230: an end that came with no usage, or whose CPU the runner never read (HS-253), also has `usage_lost: true` — its CPU is not known, so nothing was charged for it past what the sweep charged while it ran, and no estimate stands in (*Budgets and caps*) — while `counts_lost` keeps its own meaning, the session's network counts; each key is left out when false. A guest its runner no longer has gets no `session` row at all, and its lost usage is counted in `hostside_usage_lost_total` alone (*Metrics*). HS-111: `connections` is `"on"` or `"off"`, the setting the session ran with (as its guest object reports it, not the config at its end), with `connections_lost: true` when its records are not whole or could not be read, when `counts_lost` is set, or when the boot was asked the setting and ran without it, and `connections_capped: true` when attempts were omitted; each flag left out when false (*Connection audit*) |
 | `connection` | one connection attempt of a session that kept its records (HS-111): `session`, `host` (normalised hostname or null), `port` (or null), `outcome` (a word of the closed vocabulary), `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the attempt's start; shown only with `--kind connection` |
 | `connection_total` | a session's total of the connection attempts without a row of their own (HS-111), one row when any were omitted: `session`, `count`, `egress_bytes`, `ingress_bytes`, `duration_ms`; its `at` is the earliest start among them |
 | `grants` | a change of active grant names: `from`, `to`; `limits` (the sandbox's stored limits by grant) when they changed (*Limits for one sandbox*); `until` (the end time by name, unix ms) when the change set a time limit, and a removal the broker made because a time limit passed has `by: "time_limit"` (*A grant with a time limit*); one it made as a sandbox came back has `by: "sweep"` (*A sandbox that comes back*), and `own_revoked` as a revoke's has; a control revoke has `by: "control"`, and `own_revoked` (the names of the client's own capabilities it took, sorted) when it took any, and no `own` (*A client's own capabilities*); a change of a trusted client with no `widen` that `tighten-only` would have refused (more names, or a wider scope) has `widened: true` |
@@ -5416,6 +5459,12 @@ When at least one client has configured grants,
 service refusal words in ended sessions. The session audit keeps the same
 grant counters; no grant name is a metric label.
 
+`hostside_cpu_ms_month{client}` is a gauge: the client's active CPU ms this
+UTC month as the ledger holds it, its ended sessions and its running ones up
+to the sweep's last charge (*Budgets and caps*). Each sweep sets it, after
+its charges, and its `# HELP` line says so; `hostside_usage_lost_total` has
+one too, which says what it lacks.
+
 `hostside_tainted_open{client}` is a gauge: the client's running
 sandboxes that are tainted and either not on `deny-all` or holding a grant
 whose configured `egress` is true. It reads the stored profiles, not what
@@ -5488,7 +5537,9 @@ word wins: a stop that finds the guest ended by its deadline is a
 | `control` | the control socket's stop (`POST /control/v1/sandboxes/{name}/stop`); its series is there from the start only when `[control]` is configured (*Control socket*) |
 
 `hostside_usage_lost_total` counts each session whose active CPU the
-broker could not charge because it was not known (HS-230): an end ledgered
+broker could not charge because it was not known (HS-230): what it used
+after the sweep's last charge of it, all of it when none was charged. That is
+an end ledgered
 with no usage or with a CPU the runner never read, and a running sandbox whose guest its runner no longer had —
 that one's end is recorded by no row at all (no `session` audit row, no
 ledger entry; both are written if the guest comes back, *A sandbox that comes back*), so the counter, with `hostside_guest_ends_total{reason="gone"}`

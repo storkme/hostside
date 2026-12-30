@@ -172,8 +172,11 @@ pub struct Meta {
     pub work: Option<String>,
     #[serde(default)]
     pub last_end: Option<LastEnd>,
-    /// The last CPU reading of the running session, every 5 s: what a restart has left.
-    #[serde(default)]
+    /// The last CPU reading of the running session, every 5 s: what a restart has left. In the
+    /// API's guest object only while the guest is `running` or `stopping`, the session's CPU so
+    /// far for the broker's ledger; left out when none was read yet, and in every other state,
+    /// where the record may still hold the session before's (`Guest::view`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cpu_usec: Option<u64>,
     /// The last reading of its wait for a core, taken with it.
     #[serde(default)]

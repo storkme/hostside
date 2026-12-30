@@ -436,7 +436,10 @@ async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
             app.room_freed(client);
         }
     }
+    // The running sessions as the table has them before the lists are read (`charge_running`).
+    let ran = rows(app, "status = 'running'", []);
     let (listed, answered, healths) = list(app).await;
+    charge_running(app, now, &ran, &listed);
     let returned = reconcile(app, &listed, &answered).await;
     revokes_owed(app, &answered).await;
     // The disks awaiting deletion: a replaced environment's old disk, a deleted one's, whose
@@ -453,6 +456,23 @@ async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
     reclaim_disk(app, now, &healths, &freed, &listed, &returned).await;
     notices(app, now);
     app.runners_map().keys().filter(|n| !healths.contains_key(*n)).cloned().collect()
+}
+
+/// Each running session's CPU since its last charge, into its client's row for the pass's UTC
+/// day (SPEC.md, *Budgets and caps*), from the guests the lists gave: no call of its own. `ran`
+/// was read before the lists, and a charge is made only while the row still runs that session
+/// (`Db::charge_running`), so a figure is never put on a session booted after it was read. A
+/// guest with no figure (not read yet, a runner from before it) is charged at its end, as is
+/// what a session uses after the last pass.
+fn charge_running(app: &App, now: i64, ran: &[Row], listed: &HashMap<String, Seen>) {
+    let day = crate::day(now);
+    for row in ran {
+        let (Some(sid), Some(vm)) = (row.session_id.as_deref(), row.vm_id.as_deref()) else { continue };
+        let Some(ms) = listed.get(vm).and_then(|seen| seen.guest.cpu_so_far()) else { continue };
+        if let Err(e) = app.db().charge_running(row.id, sid, &row.client, &day, ms) {
+            error!(client = %row.client, sandbox = %row.name, error = %e, "sweep: a running session's CPU was not charged; the next pass or its end charges it");
+        }
+    }
 }
 
 /// The revokes still owed, from the start (`control::revoke_at_start`) or an operator's that

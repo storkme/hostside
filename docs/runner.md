@@ -2056,7 +2056,7 @@ The broker clamps a session to
 {"id":"v-12","state":"running","vcpus":1,"mem_mib":1024,
  "disk_size_bytes":4294967296,"disk_used_bytes":183500800,
  "session_start_ms":1764417600000,"started_ms":1764417600000,"deadline_ms":1764419400000,"boot_ms":1060,"work":"rw",
- "image":"<64 hex>",
+ "image":"<64 hex>","last_cpu_usec":2140000,
  "last_end":{"reason":"halt","at_ms":1764417000000,
              "usage":{"cpu_usec":3260000,"cpu_wait_usec":140000,"mem_peak_bytes":641728512,"duration_ms":600000,"egress_bytes":1200,"ingress_bytes":88000,
                       "names":{"github.com":{"granted":3,"refused":{}},"pastebin.com":{"granted":0,"refused":{"not_allowed":1}}},
@@ -2078,7 +2078,16 @@ records also has `"audit_connections": true` (HS-111; left out otherwise: a
 session that ran off, or one whose proxy from before kept none). The records
 themselves are never in the object (*A guest's connection records*).
 `last_end` is `null` until a first session ends, and stays from the session
-before while a new one runs. **Usage of a session**: `cpu_usec` as above,
+before while a new one runs. `last_cpu_usec` is a `running` or `stopping`
+guest's CPU so far in its session, in µs, as the runner last read its cgroup
+(every 5 s; the same reading a `runner_restart` end names): the broker's
+sweep charges it to the ledger while the session runs (SPEC.md, *Budgets and
+caps*). It only grows within a session. It is left out until the session's
+first reading, and in every other state: a `starting` guest's record still
+holds the session before's, and a `stopped` one's figure is its end's,
+`last_end.usage.cpu_usec`. So it is never an earlier session's. A runner from
+before 2026-12-30 sent the record's figure in every state, `null` included;
+the broker reads it only of a guest that runs. **Usage of a session**: `cpu_usec` as above,
 `null` when the cgroup was never read in the session (not known, never a 0);
 `cpu_wait_usec`, how long the guest waited for a core of the host: the kernel's
 `some` total for the guest's cgroup, all of Firecracker's threads with the vCPUs.

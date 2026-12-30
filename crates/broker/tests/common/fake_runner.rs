@@ -196,6 +196,11 @@ pub struct Vm {
     pub any_name: bool,
     /// `{"reason","at_ms","usage"}` once a session has ended.
     pub last_end: Option<Value>,
+    /// The running session's CPU so far, as the runner's sampler last read it: the guest
+    /// object's `last_cpu_usec` while it runs. None (left out) until a test sets it, as a
+    /// runner gives none before its first sample, and as one from before the field; a boot
+    /// clears it.
+    pub cpu_so_far: Option<i64>,
     /// The workspace as the agent reports it at boot (`rw`, `ro`, `none`).
     pub work: String,
     /// What the sparse file holds, before anything was written.
@@ -260,6 +265,10 @@ impl Vm {
             "boot_ms": self.boot_ms,
             "work": self.work, "last_end": self.last_end, "image": self.image,
         });
+        // As the runner: the session's CPU so far only while it runs, and only once read.
+        if let Some(cpu) = self.cpu_so_far.filter(|_| self.running()) {
+            o["last_cpu_usec"] = json!(cpu);
+        }
         // As the runner's `meta.json`: `sealed` only when true.
         if self.sealed {
             o["sealed"] = json!(true);
@@ -287,6 +296,7 @@ impl Vm {
             names: vec![],
             any_name: false,
             last_end: None,
+            cpu_so_far: None,
             work: String::new(),
             disk_used_base,
             ws,
@@ -909,6 +919,7 @@ impl Fake {
         vm.started_ms = Some(t);
         vm.deadline_ms = deadline_ms;
         vm.no_end = deadline_ms.is_none();
+        vm.cpu_so_far = None;
         vm.boot_ms = Some(self.boot_ms as i64);
         vm.work = self.work.clone();
         vm.daemon_entrypoint = opts.daemon_entrypoint;

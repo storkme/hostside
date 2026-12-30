@@ -502,6 +502,11 @@ impl Guest {
         // The record's, not the API's.
         meta.slot = None;
         meta.session = None;
+        // The running session's CPU so far, and never the session before's: a start keeps that
+        // until its guest runs, and an end leaves its own figure, which `last_end` has.
+        if !matches!(meta.state, State::Running | State::Stopping) {
+            meta.last_cpu_usec = None;
+        }
         if let Some(e) = meta.last_end.as_mut() {
             e.session = None;
         }
@@ -3495,6 +3500,24 @@ mod tests {
         g.update(|m| m.state = State::Stopped);
         g.read_cpu(2, Some(1), None);
         assert_eq!(g.meta().last_cpu_usec, None, "ended: its end is written");
+    }
+
+    #[test]
+    fn the_guest_object_has_the_running_sessions_cpu_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = Meta::new("g", 1, 512, 1 << 20);
+        (meta.state, meta.session) = (State::Running, Some(1));
+        let g = Guest::new("g", dir.path().to_path_buf(), meta);
+        let cpu = |g: &Guest| serde_json::to_value(g.view()).unwrap().get("last_cpu_usec").cloned();
+        assert_eq!(cpu(&g), None, "none read yet: left out, never a 0 or a null");
+        g.read_cpu(1, Some(700_000), None);
+        assert_eq!(cpu(&g), Some(serde_json::json!(700_000)), "running");
+        g.update(|m| m.state = State::Stopping);
+        assert_eq!(cpu(&g), Some(serde_json::json!(700_000)), "stopping: still its session's");
+        g.update(|m| m.state = State::Stopped);
+        assert_eq!(cpu(&g), None, "stopped: its end has it");
+        g.update(|m| (m.state, m.session) = (State::Starting, Some(2)));
+        assert_eq!(cpu(&g), None, "starting: the record still has the session before's");
     }
 
     #[test]

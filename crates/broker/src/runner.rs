@@ -155,6 +155,11 @@ pub struct Guest {
     /// `rw`, `ro` or `none`.
     pub work: Option<String>,
     pub last_end: Option<LastEnd>,
+    /// A running (or stopping) guest's CPU so far, as the runner last sampled it (every few
+    /// seconds): the sweep charges it to the ledger while the session runs. Absent when not read
+    /// yet, and from a runner from before it; read only of a guest that runs ([`Guest::cpu_so_far`]).
+    #[serde(default)]
+    pub last_cpu_usec: Option<i64>,
     /// The image its last boot was from, as the runner names it (HS-88); null before its first
     /// boot on a runner that reports one, and absent from an older runner.
     #[serde(default)]
@@ -231,6 +236,12 @@ impl Guest {
 
     pub fn running(&self) -> bool {
         matches!(self.state.as_str(), "running" | "stopping")
+    }
+
+    /// The running session's CPU so far, in ms: none from a guest that does not run, where a
+    /// runner from before the field could show an earlier session's.
+    pub fn cpu_so_far(&self) -> Option<i64> {
+        self.last_cpu_usec.filter(|_| self.running()).map(|c| c / 1000)
     }
 }
 
@@ -1547,6 +1558,27 @@ pub fn own_refusal(e: &RunnerError, client: &str, sandbox: &str, runner: &str, w
         return Some(failed_call(*status, code, message, word, what));
     }
     None
+}
+
+#[cfg(test)]
+mod guest_tests {
+    use super::*;
+
+    /// The CPU so far is read only of a guest that runs: a runner from before the field shows
+    /// the session before's in a guest that is starting, and its end's in one that is stopped.
+    #[test]
+    fn the_cpu_so_far_is_a_running_guests_alone() {
+        let guest = |state: &str| -> Guest {
+            serde_json::from_value(serde_json::json!({"id": "v-1", "state": state, "vcpus": 1, "mem_mib": 1, "disk_size_bytes": 1,
+                "disk_used_bytes": 1, "started_ms": null, "deadline_ms": null, "boot_ms": null, "work": null, "last_end": null,
+                "last_cpu_usec": 1_500_999}))
+            .unwrap()
+        };
+        assert_eq!(guest("running").cpu_so_far(), Some(1500));
+        assert_eq!(guest("stopping").cpu_so_far(), Some(1500));
+        assert_eq!(guest("starting").cpu_so_far(), None);
+        assert_eq!(guest("stopped").cpu_so_far(), None);
+    }
 }
 
 #[cfg(test)]

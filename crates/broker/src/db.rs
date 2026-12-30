@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     describe         TEXT,            -- the environment's lines for the names it was made with (proposal 0016 R-108): a JSON object, name to line; NULL for none
     boot_asked_ms    INTEGER,         -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; 1 where that session ran when its guest was lost, or as a stray (HS-320); NULL otherwise
     base             TEXT,            -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
+    net_grants       TEXT,            -- named network grants (proposal 0019): JSON object, name to {profiles, allow, until (unix ms or null), warned}; NULL for none
     UNIQUE(agent, name)
 );
 -- Outlives every sandbox and every retention policy. Only generated names
@@ -216,6 +217,8 @@ const ADDED: &[(&str, &str, &str)] = &[
     // client's own. NULL for every other status, and for a row a broker from before the column
     // stopped, as it is for an end the broker has no word for.
     ("sandboxes", "stopped_reason", "TEXT"),
+    // Named network grants (proposal 0019): a JSON object by name; NULL for none.
+    ("sandboxes", "net_grants", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -319,6 +322,9 @@ pub struct Row {
     /// a row that runs again clears it ([`Db::resumed`]), and one a broker from before the column
     /// stopped has none.
     pub stopped_reason: Option<String>,
+    /// The named network grants (proposal 0019; [`crate::net_grants::decode`]); the row's
+    /// `profile`, `allow`, `net_since` and `net_warned` are the grant `default`.
+    pub net_grants: Option<String>,
 }
 
 impl Row {
@@ -432,7 +438,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base, stopped_reason";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base, stopped_reason, net_grants";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -483,6 +489,7 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         boot_asked_ms: r.get(44)?,
         base: r.get(45)?,
         stopped_reason: r.get(46)?,
+        net_grants: r.get(47)?,
     })
 }
 
@@ -1247,13 +1254,13 @@ impl Db {
         Ok(())
     }
 
-    /// The runner took a client's change of the network: the profiles, the client's own hosts
-    /// (as their columns hold them) and the clock, `None` on deny-all, which also clears the
-    /// warning.
+    /// The runner took a client's change of the network (`PUT …/profile`): the profiles, the
+    /// client's own hosts (as their columns hold them) and the clock, `None` on deny-all, which
+    /// also clears the warning. It states the whole network, so every named grant goes.
     pub fn network_changed(&self, id: i64, profile: &str, names: Option<&str>, net_since: Option<i64>) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE sandboxes SET profile = ?1, names = ?4, net_since = ?2,
-             net_warned = CASE WHEN ?2 IS NULL THEN 0 ELSE net_warned END
+             net_warned = CASE WHEN ?2 IS NULL THEN 0 ELSE net_warned END, net_grants = NULL
              WHERE id = ?3",
             params![profile, net_since, id, names],
         )?;
@@ -1270,6 +1277,12 @@ impl Db {
         Ok(())
     }
 
+    /// The named network grants, as [`crate::net_grants::encode`] gives them (proposal 0019).
+    pub fn set_net_grants(&self, id: i64, grants: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE sandboxes SET net_grants = ?2 WHERE id = ?1", params![id, grants])?;
+        Ok(())
+    }
+
     /// The client was warned that its network will be cut; `limit` is the one it was warned under.
     pub fn network_warned(&self, id: i64, limit: i64) -> rusqlite::Result<()> {
         self.conn.execute("UPDATE sandboxes SET net_warned = ?2 WHERE id = ?1", params![id, limit])?;
@@ -1283,7 +1296,7 @@ impl Db {
     pub fn revoked(&self, id: i64, own_too: bool) -> rusqlite::Result<()> {
         let own = if own_too { ", own = NULL" } else { "" };
         self.conn.execute(
-            &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL{own} WHERE id = ?1"),
+            &format!("UPDATE sandboxes SET profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0, revoked = 1, grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL, net_grants = NULL{own} WHERE id = ?1"),
             params![id],
         )?;
         Ok(())
@@ -1610,7 +1623,7 @@ impl Db {
         self.conn.execute(
             "UPDATE sandboxes SET status = 'stopped', snapshot_expires = ?2, delete_warned = 0, reminded = 0, logs_until = NULL,
                     profile = 'deny-all', names = NULL, net_since = NULL, net_warned = 0,
-                    grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL, own = NULL
+                    grants = '[]', grant_scopes = NULL, grant_limits = NULL, grant_until = NULL, own = NULL, net_grants = NULL
              WHERE id = ?1 AND status = 'gone'",
             params![id, expires],
         )?;

@@ -83,7 +83,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     let row = with_its_end(app, row).await?;
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::no_guest(&row))?;
     let runner = app.runner_of(&row)?;
-    settle_lost_boot(app, &row).await?;
+    settle_lost_boot(app, &row, "a resume").await?;
 
     let Asked { session, grants: requested_until, task } = judge_body(call, &row, &m)?;
     let row = without_overdue_grants(app, row, &m).await?;
@@ -141,15 +141,16 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
         }
         return Err(e.into());
     }
-    if !grants.until.is_empty() { app.grant_due.notify_one(); }
+    if !grants.until.is_empty() || row.net_grants.is_some() { app.grant_due.notify_one(); }
     meta.admit(app, 2);
     if let Some(slot) = slot.as_mut() {
         slot.written = true;
     }
     drop(slot);
     if row.tainted && !running {
-        if let Some(how) = opened(a, &network.profile, &grants.active, "resumed off deny-all", "resumed with egress grants") {
-            app.tainted_open(&row.client, &row.name, &network.list, &network.hosts, how);
+        if let Some(how) = opened(a, &network.whole, &grants.active, "resumed off deny-all", "resumed with egress grants") {
+            let shown = crate::net_grants::now(&app.cfg, &row);
+            app.tainted_open(&row.client, &row.name, &shown.list, &shown.names, how);
         }
     }
     info!(client = %row.client, sandbox = %row.name, profile = %profiles::network_text(&network.list, &network.hosts), "resumed");
@@ -194,10 +195,10 @@ async fn with_its_end(app: &App, row: Row) -> Result<Row, BrokerError> {
 /// refused here, as its own start would be, with the mark left as it is. So is one whose guest
 /// the runner no longer has: the row is `gone`, the mark still that boot's, to be settled should
 /// the guest be found again.
-async fn settle_lost_boot(app: &App, row: &Row) -> Result<(), BrokerError> {
+pub(super) async fn settle_lost_boot(app: &App, row: &Row, what: &str) -> Result<(), BrokerError> {
     match crate::sweep::settle_boot_asked(app, row).await {
         Ok(()) => Ok(()),
-        Err(Unsettled::Runner(e)) => Err(app.runner_err(row, e, "a resume")),
+        Err(Unsettled::Runner(e)) => Err(app.runner_err(row, e, what)),
         Err(Unsettled::Busy | Unsettled::Db) => Err(BrokerError::internal()),
     }
 }
@@ -257,10 +258,16 @@ fn names_grants(m: &Map<String, Value>) -> bool {
 }
 
 /// A boot, and a running resume which keeps the stored list, must not carry an
-/// already expired grant into the resumed session. The caller owns the turn.
+/// already expired grant into the resumed session. A running resume that names its grants
+/// states the capabilities alone, so a named network grant that is over ends here too.
+/// The caller owns the turn.
 async fn without_overdue_grants(app: &App, row: Row, m: &Map<String, Value>) -> Result<Row, BrokerError> {
     let was_running = row.status == "running";
-    if (was_running && names_grants(m)) || !expire_grants(app, &row).await? {
+    let ended = match was_running && names_grants(m) {
+        true => super::net::expire_net_grants(app, &row).await?,
+        false => expire_grants(app, &row).await?,
+    };
+    if !ended {
         return Ok(row);
     }
     let row = app.row(row.id)?;
@@ -438,6 +445,8 @@ struct Network {
     /// The client's own hosts beside the profiles.
     hosts: Vec<String>,
     profile: Profile,
+    /// The whole network it boots on: `default` and every named grant that holds (proposal 0019).
+    whole: Profile,
     /// What the runner is told of it.
     names: Vec<String>,
     any_name: bool,
@@ -450,8 +459,11 @@ impl Network {
     fn now(app: &App, row: &Row) -> Network {
         let now = now();
         let (list, hosts, profile) = profiles::now(&app.cfg, &row.client, &row.profile, row.allow.as_deref()).booted();
-        let (names, any_name) = profile.runner_names();
-        Network { now, list, hosts, profile, names, any_name }
+        // `default` as it boots, beside the named grants that have not ended: one that has is
+        // never booted, whether the timer has been at the row or not.
+        let whole = crate::net_grants::now(&app.cfg, row).union;
+        let (names, any_name) = whole.runner_names();
+        Network { now, list, hosts, profile, whole, names, any_name }
     }
 }
 

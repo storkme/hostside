@@ -17,6 +17,9 @@ tool of one's own on a socket.
 is accepted (2026-12-22); its first stage, `install.sh --starter`, comes
 before any download.
 
+[0019, Layered network grants](0019-layered-network-grants.md) is accepted
+(2026-12-30); its first stage is being built.
+
 Proposals 0001 and 0002 are not published here. Later documents cite some of
 their ids, so the definitions are carried below, condensed. Stable ids, and
 the rule that they are never renumbered, are described in [docs/README.md](../README.md).

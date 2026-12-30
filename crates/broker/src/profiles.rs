@@ -209,6 +209,22 @@ pub fn judge(a: &ClientCfg, list: &[String], names: &[String]) -> Result<(Vec<St
     Ok((sorted, union))
 }
 
+/// A named network grant's hosts under the config as it is now (proposal 0019): its union, an
+/// allowlist, or `None` when the grant would now be refused (a profile since removed, one that
+/// now stands alone, hosts of the client's own it may no longer name), which then opens nothing.
+pub fn grant_union(a: &ClientCfg, list: &[String], names: &[String]) -> Option<Profile> {
+    if !names.is_empty() && !a.may_name_own() {
+        return None;
+    }
+    if list.iter().any(|n| stands_alone(a, n)) {
+        return None;
+    }
+    match union_of(a, list, names) {
+        Ok(p @ Profile::Allow(_)) => Some(p),
+        _ => None,
+    }
+}
+
 /// A stored list, read under the config as it is now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Now {

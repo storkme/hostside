@@ -262,6 +262,8 @@ const CREATE_FIELDS: &[&str] = &[
     // Taken out of the body by `take_own` before `plan_create`, so `only` never sees it; a
     // field of a create all the same.
     "own",
+    // The named network grants (proposal 0019), taken out of the body before `plan_create`.
+    "network",
 ];
 const COMMAND_FIELDS: &[&str] = &[
     "command",

@@ -2150,6 +2150,28 @@ async fn notices_list_without_acking_and_ack_by_id() {
     assert!(o.code == 0 && o.stdout.contains(&format!("cmd={c}")), "{o:?}");
 }
 
+/// Named network grants beside `profile`: `--add-allow` changes nothing and says what does, and a
+/// profile change says which grants it withdrew and names `default`'s own hosts alone.
+#[tokio::test]
+async fn profile_on_a_sandbox_with_network_grants() {
+    let h = start_with(|s| {
+        let s = s.replacen("[clients.assistant]\n", "[clients.assistant]\ntrusted = true\n", 1);
+        s.replacen("profiles = [\"deps-npm\", \"deps-e2e\", \"docs\", \"open\"]\n", "", 1)
+    })
+    .await;
+    let sock = h.sock("assistant");
+    let name = hs(&sock, &["new", "--keep", "--profile", "docs", "--allow", "a.example.com"]).await.stdout.trim().to_string();
+    let o = hs(&sock, &["open", &name, "lookup", "--allow", "x.example.com", "--until", "withdrawn"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let o = hs(&sock, &["profile", &name, "--add-allow", "c.example.com"]).await;
+    assert!(o.code == 1 && o.stderr.contains("(lookup)") && o.stderr.contains("hostside open"), "{o:?}");
+    let v: Value = serde_json::from_str(&hs(&sock, &["--json", "show", &name]).await.stdout).unwrap();
+    assert_eq!((v["network"]["lookup"]["until"].clone(), v["allow"].clone()), (json!("withdrawn"), json!(["a.example.com", "x.example.com"])));
+    let o = hs(&sock, &["profile", &name, "docs"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(o.stderr, format!("hostside: {name}: taken from its own hosts: a.example.com; --add-allow puts them back\nhostside: {name}: its network grants are withdrawn: lookup\n"));
+}
+
 /// HS-201: `profile --add-allow` keeps the sandbox's profiles and own hosts and adds to them.
 #[tokio::test]
 async fn add_allow_keeps_the_network_and_adds_to_it() {

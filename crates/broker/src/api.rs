@@ -37,6 +37,7 @@ mod files;
 mod kill;
 mod lifecycle;
 mod lines;
+mod net;
 mod own_keys;
 mod resume;
 mod status;
@@ -44,6 +45,7 @@ mod stream;
 mod switch;
 
 pub(crate) use command::ended_timed_out;
+pub(crate) use net::{swap_network, Change, send_network};
 use lines::take_text;
 pub(crate) use stream::STREAM_LINGER_MS;
 
@@ -74,7 +76,7 @@ pub struct Ctx {
 
 /// What a call spent, per step, in ms: `Server-Timing`.
 #[derive(Default)]
-struct Timings(BTreeMap<&'static str, u128>);
+pub(crate) struct Timings(BTreeMap<&'static str, u128>);
 
 impl Timings {
     async fn timed<T>(&mut self, step: &'static str, f: impl std::future::Future<Output = T>) -> T {
@@ -404,7 +406,7 @@ async fn dispatch(
             let a = ctx.app.client(&ctx.client);
             let all: Vec<Value> = rows
                 .iter()
-                .map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty()))
+                .map(|r| object(&ctx.app.cfg, r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty()))
                 .collect();
             Ok(Json(json!({"sandboxes": all})).into_response())
         }
@@ -588,7 +590,7 @@ fn grant_end_times(m: &Map<String, Value>, at: i64) -> Result<BTreeMap<String, i
 
 /// A time as the sandbox object shows a grant's `until` (`rfc3339_ms`), to unix ms: UTC, the
 /// seconds whole or with up to three digits of fraction. Anything else is `None`.
-fn until_ms(s: &str) -> Option<i64> {
+pub(crate) fn until_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b.last() != Some(&b'Z') {
         return None;
@@ -612,7 +614,7 @@ fn until_ms(s: &str) -> Option<i64> {
     Some((crate::admin::days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec) * 1000 + ms)
 }
 
-fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
+fn object(cfg: &crate::config::Config, r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
     let ms = |t: i64| rfc3339(t.div_euclid(1000));
     let status = shown_status(r, live);
     let snapshot = (r.persistent && status == "stopped" && r.vm_id.is_some()).then(|| {
@@ -638,8 +640,14 @@ fn object(r: &Row, live: Option<&Live>, show_grants: bool) -> Value {
         // The image its last boot ran on (HS-257): null from before, or when the runner named none.
         "base": r.base,
     });
-    // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
-    o = profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()));
+    // The whole network, every grant's, by the key rule (SPEC.md, *Profiles that compose*,
+    // *Network grants*).
+    let whole = crate::net_grants::now(cfg, r);
+    o = profiles::with_keys(o, &whole.list, &whole.names);
+    // Each grant, to a client no rule judges and of any sandbox that holds one (as `grants`).
+    if cfg.clients.get(&r.client).is_some_and(|a| a.widen_rule().is_none()) || r.net_grants.is_some() {
+        o["network"] = crate::net_grants::shown_object(cfg, r);
+    }
     // Shown to a client with grants on its menu, and to any whose sandbox is granted a name,
     // its own capabilities among them.
     let granted = r.grant_names();
@@ -826,7 +834,7 @@ async fn reply(app: &App, id: i64) -> Result<Response, BrokerError> {
     let row = app.row(id)?;
     let live = live_of(app, &row).await;
     let show_grants = app.client_has_caps(&row.client) || !row.grant_names().is_empty();
-    Ok(Json(object(&row, Some(&live), show_grants)).into_response())
+    Ok(Json(object(&app.cfg, &row, Some(&live), show_grants)).into_response())
 }
 
 /// A create's or a resume's wait for room, over all of its attempts. The call makes an attempt
@@ -1140,7 +1148,8 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     }
     if !until.is_empty() { app.grant_due.notify_one(); }
     if row.tainted && client.is_some_and(|a| !a.has_egress_grant(&cur) && a.has_egress_grant(&next)) {
-        app.tainted_open(&row.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), "added egress grant");
+        let whole = crate::net_grants::now(&app.cfg, row);
+        app.tainted_open(&row.client, &row.name, &whole.list, &whole.names, "added egress grant");
     }
     let mut details = json!({"from": row.grant_names(), "to": to});
     if !own.is_empty() { details["own"] = json!(own); }
@@ -1155,9 +1164,19 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
 
 // Caller owns the turn and has reread the row. This is also used before a resume.
 pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerError> {
+    // The named network grants first (proposal 0019), then the capabilities, on the row as it
+    // then stands.
+    let net = net::expire_net_grants(app, row).await?;
+    let fresh;
+    let row = if net {
+        fresh = app.row(row.id)?;
+        &fresh
+    } else {
+        row
+    };
     let mut until = row.grant_until()?;
     let expired = row.overdue_grants(now_ms())?;
-    if expired.is_empty() { return Ok(false); }
+    if expired.is_empty() { return Ok(net); }
     until.retain(|name, _| !expired.contains(name));
     let next: Vec<String> = row.menu_grants().into_iter().filter(|g| !expired.contains(g)).collect();
     let own_granted: Vec<String> = row.own_granted().into_iter().filter(|g| !expired.contains(g)).collect();
@@ -1191,6 +1210,8 @@ enum SandboxOp<'a> {
     Stream,
     Console,
     Network,
+    NetGrantPut(&'a str),
+    NetGrantDelete(&'a str),
 }
 
 impl<'a> SandboxOp<'a> {
@@ -1216,6 +1237,8 @@ impl<'a> SandboxOp<'a> {
             (&Method::POST, ["stream"]) => Self::Stream,
             (&Method::GET, ["console"]) => Self::Console,
             (&Method::GET, ["network"]) => Self::Network,
+            (&Method::PUT, ["network", "grants", g]) => Self::NetGrantPut(g),
+            (&Method::DELETE, ["network", "grants", g]) => Self::NetGrantDelete(g),
             _ => return None,
         })
     }
@@ -1242,6 +1265,8 @@ impl<'a> SandboxOp<'a> {
             Self::Stream => "stream",
             Self::Console => "console",
             Self::Network => "network",
+            Self::NetGrantPut(_) => "network_grant_put",
+            Self::NetGrantDelete(_) => "network_grant_delete",
         }
     }
 }
@@ -1341,6 +1366,14 @@ async fn sandbox_op(
         SandboxOp::Grants => {
             let row = running_row(ctx, meta, name)?;
             switch::grants(ctx, meta, row, body).await
+        }
+        SandboxOp::NetGrantPut(g) => {
+            let row = own_row(ctx, meta, name)?;
+            net::put(ctx, meta, row, g, body).await
+        }
+        SandboxOp::NetGrantDelete(g) => {
+            let row = own_row(ctx, meta, name)?;
+            net::delete(ctx, meta, row, g).await
         }
         SandboxOp::FilesPut => {
             let row = running_row(ctx, meta, name)?;
@@ -1972,6 +2005,7 @@ mod tests {
             boot_asked_ms: None,
             base: None,
             stopped_reason: None,
+            net_grants: None,
         }
     }
 

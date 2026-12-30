@@ -67,7 +67,7 @@ pub(super) async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         "waiting": waiting_calls(app, client),
         // The operator's drain, for every client: null when off (SPEC.md, *Draining a host*).
         "draining": crate::drain::status_value(app),
-        "sandboxes": held.rows.iter().map(|r| object(r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
+        "sandboxes": held.rows.iter().map(|r| object(&ctx.app.cfg, r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
     });
     if a.trusted {
         as_trusted(app, client, &mut answer);

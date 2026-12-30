@@ -952,7 +952,9 @@ fn give_back(app: &App, row: &Row, seen: &Seen) -> Result<(), &'static str> {
     act(app, "returned");
     warn!(sandbox = %row.name, client = %row.client, runner = %seen.runner, "a sandbox's guest is on its runner again after the runner had lost it; the sandbox is stopped again, with its files, on deny-all and with no grants");
     let deny = ["deny-all".to_string()];
-    let (profiles, hosts) = (crate::profiles::decode(&row.profile), crate::profiles::decode_names(row.allow.as_deref()));
+    // The whole network it had, every grant's: none of it comes back.
+    let whole = crate::net_grants::now(&app.cfg, row);
+    let (profiles, hosts) = (whole.list, whole.names);
     if profiles != deny || !hosts.is_empty() {
         let mut details = crate::profiles::change_keys(&profiles, &hosts, &deny, &[]);
         details.insert("by".into(), json!("sweep"));
@@ -1150,7 +1152,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
         let idle_secs = eff_idle(app, &row);
         let idle = idle_secs > 0 && now - row.last_used >= idle_secs;
         let warn_at = eff_open(app, &row) - s.network_warn_secs;
-        if !idle && row.net_since.is_none_or(|t| now - t < warn_at) {
+        if !idle && row.net_since.is_none_or(|t| now - t < warn_at) && named_due(&row, now, s.network_warn_secs).is_empty() {
             continue;
         }
         // Something may be due: once any call on it has finished, decide on
@@ -1178,51 +1180,124 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             }
             continue;
         }
+        // A named grant whose end is near (proposal 0019): warned of when a host really closes.
+        warn_named(app, &row, now, s.network_warn_secs);
         // Wall-clock time since the network last left deny-all, whatever the activity.
         let Some(since) = row.net_since else { continue };
         let open = now - since;
         let limit = eff_open(app, &row);
+        let grants = crate::net_grants::decode(row.net_grants.as_deref());
+        // The named grants that hold at `default`'s end: what is left once it is cut.
+        let at_end = (since + limit) * 1000;
+        let named = !crate::net_grants::live(&app.cfg, &row.client, row.revoked, &grants, at_end).is_empty();
         if open >= limit {
-            // The proxy's list is the policy: swapped to deny-all, no readback.
-            let swap = match row.runner.as_deref().and_then(|r| app.runners_map().get(r)) {
-                Some(r) => Some(r.names(row.vm_id.as_deref().unwrap_or(""), &[], false).await),
-                None => None,
-            };
-            // The guest ended on its own since this pass read the runners' lists: no network is
-            // left to cut, and its end is recorded as its own (HS-97).
-            if matches!(&swap, Some(Err(e)) if crate::api::conflict(e)) && reconcile_ended(app, row.id).await {
-                act(app, "ended");
-                continue;
-            }
-            let cut = matches!(swap, Some(Ok(_)));
-            if cut {
-                // Told once the row says it (HS-286): a row not written still says the network is
-                // open, and the next pass cuts it again and tells the client then.
-                if let Err(e) = app.db().network_closed(row.id) {
-                    error!(client = %row.client, sandbox = %row.name, error = %e, "sweep: a network was cut to deny-all and its row not written; the next pass does it again");
-                    continue;
+            let before = crate::net_grants::now(&app.cfg, &row);
+            let rest = crate::net_grants::with(&app.cfg, &row, "deny-all", None, &grants, crate::now_ms());
+            // The proxy's list is the policy: swapped to what the named grants leave, no readback.
+            // The swap goes out even when nothing closes: a list that fell back is still on the proxy.
+            let cut = crate::api::swap_network(app, &row, &rest.union, crate::api::Change::End, "the sweep's cut of the network", None, |db| db.network_closed(row.id)).await;
+            match cut {
+                Ok(()) => {
+                    act(app, "cut_network");
+                    let hosts = crate::net_grants::closing(&before.union, &rest.union);
+                    // Told once the row says it (HS-286). With named grants standing, only of hosts
+                    // that really closed.
+                    if !named || hosts.as_ref().is_none_or(|h| !h.is_empty()) {
+                        let mut body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
+                                              "open_min": open / 60});
+                        // None: every host closes, so there is no list.
+                        if let Some(hosts) = hosts.filter(|_| named) {
+                            body["hosts"] = json!(hosts);
+                        }
+                        app.notice(&row.client, crate::profiles::with_keys(body, &rest.list, &rest.names));
+                    }
                 }
-                act(app, "cut_network");
-                let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name,
-                                  "open_min": open / 60});
-                let body = crate::profiles::with_keys(body, &["deny-all".to_string()], &[]);
-                app.notice(&row.client, body);
-            } else {
-                error!(client = %row.client, sandbox = %row.name, "could not cut the network to deny-all; stopping the guest instead");
-                if app.stop_fail_closed(&row, "sweep").await {
-                    act(app, "cut_network_stop");
+                // The guest ended on its own since this pass read the runners' lists: no network is
+                // left to cut, and its end is recorded as its own (HS-97).
+                Err(f) if f.error.code == "broker_not_running" && reconcile_ended(app, row.id).await => act(app, "ended"),
+                Err(f) if f.error.code == "broker_not_running" => {
+                    error!(client = %row.client, sandbox = %row.name, "could not cut the network; stopping the guest instead");
+                    if app.stop_fail_closed(&row, "sweep").await {
+                        act(app, "cut_network_stop");
+                    }
                 }
+                Err(f) if f.stopped => act(app, "cut_network_stop"),
+                // A row not written still says the network is open, and the next pass cuts it
+                // again and tells the client then.
+                Err(f) => error!(client = %row.client, sandbox = %row.name, code = f.error.code, "sweep: the network was not cut, or its row not written; the next pass does it again"),
             }
         } else if open >= limit - s.network_warn_secs && row.net_warned != limit {
+            // With named grants standing at its end, the warning names the hosts that really
+            // close, and none is given while they cover every one (looked at again each pass).
+            let mut body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
+                                  "open_min": open / 60, "in_min": (limit - open + 59) / 60});
+            if named {
+                let before = crate::net_grants::with(&app.cfg, &row, &row.profile, row.allow.as_deref(), &grants, at_end);
+                let rest = crate::net_grants::with(&app.cfg, &row, "deny-all", None, &grants, at_end);
+                let hosts = crate::net_grants::closing(&before.union, &rest.union);
+                match hosts {
+                    Some(h) if h.is_empty() => continue,
+                    Some(h) => body["hosts"] = json!(h),
+                    None => {}
+                }
+            }
             // The limit this warning is given under is stored: a warning given under another
             // limit (the profile's changed, or its list's) is not this one.
             log_failed(app.db().network_warned(row.id, limit));
-            let in_min = (limit - open + 59) / 60;
-            let body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
-                              "open_min": open / 60, "in_min": in_min});
-            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile), &crate::profiles::decode_names(row.allow.as_deref()));
-            app.notice(&row.client, body);
+            let whole = crate::net_grants::now(&app.cfg, &row);
+            app.notice(&row.client, crate::profiles::with_keys(body, &whole.list, &whole.names));
         }
+    }
+}
+
+/// The named grants of a running row whose warning is due at `now` (unix s): an end within the
+/// warning time, not passed, and not warned of.
+fn named_due(row: &Row, now: i64, warn_secs: i64) -> Vec<String> {
+    let at = now * 1000;
+    crate::net_grants::decode(row.net_grants.as_deref())
+        .into_iter()
+        .filter(|(_, g)| !g.warned && g.until.is_some_and(|end| end > at && end - warn_secs * 1000 <= at))
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// The warning of a named grant's end (proposal 0019), given 5 minutes (the warning time) before
+/// a host really closes: it names the hosts no other grant covers then. A grant whose hosts others
+/// cover gives none, and is looked at again each pass, so a withdrawal of the other is warned of
+/// in time. The caller holds the turn.
+fn warn_named(app: &App, row: &Row, now: i64, warn_secs: i64) {
+    let due = named_due(row, now, warn_secs);
+    if due.is_empty() {
+        return;
+    }
+    let mut grants = crate::net_grants::decode(row.net_grants.as_deref());
+    let default_end = row.net_since.map(|t| (t + eff_open(app, row)) * 1000);
+    for name in due {
+        let Some(end) = grants.get(&name).and_then(|g| g.until) else { continue };
+        let mut others = grants.clone();
+        let own = others.remove(&name).map(|g| (name.clone(), g)).into_iter().collect();
+        // `default` covers what it opens only while its clock runs past this end.
+        let (profile, allow) = match default_end {
+            Some(d) if d > end => (row.profile.as_str(), row.allow.as_deref()),
+            _ => ("deny-all", None),
+        };
+        let before = crate::net_grants::with(&app.cfg, row, profile, allow, &own, end - 1);
+        let rest = crate::net_grants::with(&app.cfg, row, profile, allow, &others, end);
+        let Some(hosts) = crate::net_grants::closing(&before.union, &rest.union) else { continue };
+        if hosts.is_empty() {
+            continue;
+        }
+        if let Some(g) = grants.get_mut(&name) {
+            g.warned = true;
+        }
+        if let Err(e) = app.db().set_net_grants(row.id, crate::net_grants::encode(&grants).as_deref()) {
+            error!(client = %row.client, sandbox = %row.name, error = %e, "sweep: a network grant's warning was not recorded; not given");
+            return;
+        }
+        let in_min = (end - now * 1000 + 59_999) / 60_000;
+        let body = json!({"type": "warning", "action": "end_grant", "sandbox": row.name,
+                          "grants": [name], "hosts": hosts, "in_min": in_min});
+        app.notice(&row.client, body);
     }
 }
 
@@ -1330,7 +1405,8 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
             let body = json!({"type": "reminder", "sandbox": row.name, "status": row.status,
                               "persistent": true,
                               "unused_days": unused / 86_400, "age_days": (now - row.created) / 86_400});
-            let body = crate::profiles::with_keys(body, &crate::profiles::decode(&row.profile), &crate::profiles::decode_names(row.allow.as_deref()));
+            let whole = crate::net_grants::now(&app.cfg, &row);
+            let body = crate::profiles::with_keys(body, &whole.list, &whole.names);
             app.notice(&row.client, body);
         }
     }
@@ -1597,7 +1673,7 @@ fn notices(app: &App, now: i64) {
             .map(|rs| {
                 rs.iter()
                     .filter(|r| {
-                        app.off_deny_all(client, &r.profile, r.allow.as_deref())
+                        app.off_deny_all(r)
                             || app.has_egress_grant(client, &r.menu_grants())
                     })
                     .count()

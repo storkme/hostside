@@ -93,7 +93,7 @@ async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<
     if !matches!(written, Ok(true)) {
         return Err(not_recorded(call, &mut new, &row, written).await);
     }
-    if !asked.until.is_empty() { app.grant_due.notify_one(); }
+    if !asked.until.is_empty() || asked.net.values().any(|g| g.until.is_some()) { app.grant_due.notify_one(); }
     app.observe_create(&ctx.client, began.elapsed().as_secs_f64());
     let row = app.row(new.id)?;
 
@@ -106,8 +106,9 @@ async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<
     let plan = &asked.plan;
     info!(client = %ctx.client, sandbox = %new.name, profile = %profiles::network_text(&plan.profiles, &plan.names), persistent = plan.persistent, "created");
     if new.tainted {
-        if let Some(how) = opened(a, &plan.profile, &plan.grants, "created off deny-all from a tainted sandbox", "created with egress grants from a tainted sandbox") {
-            app.tainted_open(&ctx.client, &new.name, &plan.profiles, &plan.names, how);
+        if let Some(how) = opened(a, &asked.whole, &plan.grants, "created off deny-all from a tainted sandbox", "created with egress grants from a tainted sandbox") {
+            let shown = crate::net_grants::now(&app.cfg, &row);
+            app.tainted_open(&ctx.client, &new.name, &shown.list, &shown.names, how);
         }
     }
     let (live, undone) = live_or_undone(app, meta, &row, &guest).await;
@@ -115,7 +116,7 @@ async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<
     if undone {
         undo_create(app, &ctx.client, &new.name, &row).await;
     }
-    Ok((StatusCode::CREATED, Json(answer(a, asked, &row, &live))).into_response())
+    Ok((StatusCode::CREATED, Json(answer(app, a, asked, &row, &live))).into_response())
 }
 
 /// `for_ms` and `until` go beside a stated list of grants alone, judged on the body as sent: an
@@ -180,6 +181,10 @@ struct Asked {
     left_out: Vec<(String, String)>,
     /// A trusted client with no `widen`: a change `tighten-only` would have refused.
     widened: bool,
+    /// The named network grants the create states (proposal 0019), and the network they make with
+    /// `default` (the plan's profile).
+    net: crate::net_grants::Grants,
+    whole: Profile,
 }
 
 /// What a copy is judged against: its environment's record, or its source as it stands.
@@ -200,7 +205,13 @@ impl Asked {
         // is `grants`, judged as ever; the names the menu has among the kept ones are judged alone
         // against the create's limit, at its judging place (`judge_against`).
         let rules::Wants { menu: wanted, left_out, read: wants_read } = rules::take_wants(call.a, &mut m, &own_names)?;
+        let net = match m.remove("network") {
+            Some(v) => crate::net_grants::parse_create(call.a, &v, now_ms(), app.cfg.sweep.network_warn_secs * 1000)?,
+            None => crate::net_grants::Grants::new(),
+        };
         let plan = rules::plan_create(&app.cfg, &call.ctx.client, &app.secrets, &m, &own_names)?;
+        crate::net_grants::within_limits(call.a, &net, &plan.profile)?;
+        let whole = crate::net_grants::union_with(call.a, &plan.profile, &net);
         // The time limits are judged over every name the create listed, the ones left out above too:
         // a bad entry is refused whoever it is for. Then those names' go with them.
         if let Some(Value::Array(names)) = m.get_mut("grants") {
@@ -208,7 +219,7 @@ impl Asked {
         }
         let mut until = grant_end_times(&m, now_ms())?;
         until.retain(|name, _| !left_out.iter().any(|(gone, _)| gone == name));
-        Ok(Asked { plan, own_names, disk_stated, until, wants_read, wanted, left_out, widened: false })
+        Ok(Asked { plan, own_names, disk_stated, until, wants_read, wanted, left_out, widened: false, net, whole })
     }
 
     fn judge_environment(&mut self, call: &Call, env: &Env) -> Result<(), BrokerError> {
@@ -231,8 +242,13 @@ impl Asked {
             Record::Environment(env) => (&env.profile, env.allow.as_deref(), false),
             Record::Sandbox(src) => (&src.profile, src.allow.as_deref(), src.revoked),
         };
-        let now = profiles::now(&call.ctx.app.cfg, &call.ctx.client, profile, allow);
-        self.widened |= profiles::judge_switch(a, &now, &self.plan.profiles, &self.plan.names, &self.plan.profile, revoked)?;
+        // Against what the source may reach now, every grant's: an environment keeps `default`
+        // alone. The copy's own network is its `default` and the grants its create states.
+        let now = match record {
+            Record::Environment(_) => profiles::now(&call.ctx.app.cfg, &call.ctx.client, profile, allow),
+            Record::Sandbox(src) => crate::net_grants::now(&call.ctx.app.cfg, src),
+        };
+        self.widened |= profiles::judge_switch(a, &now, &self.plan.profiles, &self.plan.names, &self.whole, revoked)?;
         let (grants, scopes) = match record {
             Record::Environment(env) => (env.grant_names(), env.grant_scopes()?),
             // Without a grant whose time has passed (HS-319): the timer may not have been at the
@@ -430,7 +446,7 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
 async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Starting, env: Option<&Env>, runner: &runner::Runner) -> (i64, Result<Guest, RunnerError>) {
     let Call { ctx, a, own_part, .. } = *call;
     let plan = &asked.plan;
-    let (names, any_name) = plan.profile.runner_names();
+    let (names, any_name) = asked.whole.runner_names();
     let disk = match &new.copy_of {
         // A grown copy of an environment's disk: only when the create asks for more.
         Some(src) if env.is_some_and(|env| new.disk_mb > env.disk_mb) => json!({"copy_of": src, "new_mib": new.disk_mb}),
@@ -570,6 +586,7 @@ fn write_running(app: &App, asked: &Asked, new: &Starting, env_describe: Map<Str
     // the row's grants then too (proposal 0016, `R-111`), so a row the runner refused stores
     // the menu's alone, and a stored granted name is the client's exactly when `own` has it.
     db.set_own(new.id, own_names)?;
+    db.set_net_grants(new.id, crate::net_grants::encode(&asked.net).as_deref())?;
     // The environment's lines for the names this sandbox has, granted or held (`R-108`).
     let has: Vec<&String> = plan.grants.iter().chain(own_names).collect();
     db.set_describe(new.id, &env_describe.into_iter().filter(|(n, _)| has.contains(&n)).collect())?;
@@ -724,6 +741,15 @@ fn audit_details(a: &ClientCfg, asked: &Asked, disk_mb: i64, origin: Option<&(St
         &plan.names,
     );
     if let Some(o) = details.as_object_mut() {
+        // The named network grants given with it (proposal 0019), each as the sandbox object shows it.
+        if !asked.net.is_empty() {
+            let shown: Map<String, Value> = asked.net.iter().map(|(n, g)| {
+                let mut m = crate::net_grants::grant_keys(g);
+                m.insert("until".into(), crate::net_grants::until_shown(g.until));
+                (n.clone(), Value::Object(m))
+            }).collect();
+            o.insert("network".into(), Value::Object(shown));
+        }
         crate::audit::put_opt(o, "task", plan.task.as_deref());
         crate::audit::env_names(plan.env.keys(), o);
         if let Some(found) = &plan.secret {
@@ -772,9 +798,9 @@ fn audit_details(a: &ClientCfg, asked: &Asked, disk_mb: i64, origin: Option<&(St
 /// The create's answer: the sandbox object, and, when a `wants` was read, what was left out, its
 /// names in order (HS-216): the key is this answer's alone — not stored, and in no other
 /// sandbox object.
-fn answer(a: &ClientCfg, asked: Asked, row: &Row, live: &Live) -> Value {
+fn answer(app: &App, a: &ClientCfg, asked: Asked, row: &Row, live: &Live) -> Value {
     let show_grants = a.has_caps() || !row.grant_names().is_empty();
-    let mut answer = object(row, Some(live), show_grants);
+    let mut answer = object(&app.cfg, row, Some(live), show_grants);
     if asked.wants_read {
         let mut left_out = asked.left_out;
         left_out.sort();

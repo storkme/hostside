@@ -1,17 +1,15 @@
 //! What a running session may reach, changed: its network's profiles and hosts, and its grants.
 
-use super::{audit, change_grants, conflict, grant_end_times, locked, read_json, reply, session, session_takes_grants, Ctx, GrantChange, Meta};
+use super::{audit, change_grants, grant_end_times, locked, read_json, reply, session, session_takes_grants, Ctx, GrantChange, Meta};
 use crate::audit::kind;
 use crate::config::Profile;
 use crate::db::Row;
 use crate::error::BrokerError;
-use crate::runner::{self, RunnerError};
 use crate::{narrow, now_ms, profiles, rules, sandbox_limits};
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{json, Value};
-use tracing::{error, warn};
 
 /// `PUT …/profile`: the network of a running session.
 pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> Result<Response, BrokerError> {
@@ -51,66 +49,20 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
             "files are being written to this sandbox; its network cannot be allow-all until that ends",
         ));
     }
-    let cur = profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref());
+    // Judged against the whole network, every grant's (proposal 0019): it is all replaced.
+    let cur = crate::net_grants::now(&app.cfg, &row);
     let widened = profiles::judge_switch(a, &cur, &list, &new_names, &new, row.revoked)?;
-    let (names, any_name) = new.runner_names();
-    let res = meta
-        .timings
-        .timed("runner", app.runner_of(&row)?.names(row.vm_id.as_deref().unwrap_or(""), &names, any_name))
-        .await;
-    if let Err(e) = res {
-        // The runner's `conflict` to a swap of names is a guest that is not running:
-        // its session ended and the sweep has not recorded it (HS-97).
-        if conflict(&e) {
-            return Err(BrokerError::not_running(&row));
-        }
-        // The runner refuses a swap it will not make (4xx) before it touches the
-        // proxy. Its own failure, or an answer that never came whole, may be a swap
-        // the proxy took all the same (its `ok` came late): the row would then say
-        // less than the proxy allows, and nothing compares the two afterwards. Fail
-        // closed, as a grants change does: the guest is stopped, so no list the row
-        // does not record stays in force.
-        let applied_maybe = match &e {
-            RunnerError::Refused { status, .. } => *status >= 500,
-            RunnerError::Unreachable(_) => true,
-            // A names swap builds no body over the runner's limit, carries no part, boots nothing.
-            RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache => false,
-        };
-        if applied_maybe {
-            warn!(client = %row.client, sandbox = %row.name, "a profile change failed at the runner; stopping the guest to fail closed");
-            if app.stop_fail_closed(&row, "sweep").await {
-                // Stopped, and the client told.
-            } else if let Some(state) = app.runner_of(&row)?.get(row.vm_id.as_deref().unwrap_or("")).await.ok().map(|g| g.state).filter(|s| s != "running") {
-                // The runner ends a guest whose proxy did not confirm a swap itself (its
-                // proxy killed, the guest with it): the stop found it ended or ending,
-                // and its end comes to the row as any end of its own does.
-                warn!(client = %row.client, sandbox = %row.name, state = runner::closed_state(&state), "a profile change failed at the runner, which ended the guest itself");
-            } else {
-                // Neither the swap nor the stop is known to have been made: the guest
-                // may run on with the list that was asked for while its row names
-                // the one before. Nothing in the row can say so; the operator is told.
-                error!(client = %row.client, sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
-                       "a profile change failed at the runner and the guest could not be stopped: its proxy may allow what the asked profile does while its row says the other; stop or revoke it by hand");
-            }
-        }
-        return Err(app.runner_err(&row, e, "a profile change"));
-    }
     // The clock runs from when the network last left deny-all. The limit it is
     // held against is the sweep's to read from the new list (the smallest of its
     // profiles', `open_secs` else the sweep's), and the warning stays as it was
     // while the network is open: the sweep gives it again when the limit it was
-    // given under is not the one in force. Deny-all clears it.
+    // given under is not the one in force. Deny-all clears it. Every named grant goes.
     let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
-    let written = app.db().network_changed(row.id, &profiles::encode(&list), profiles::encode_names(&new_names).as_deref(), since);
-    // The proxy has the new list and the row the one before, whose clock may not run, so
-    // the sweep would never close it: fail closed, as a grants change's write does.
-    if let Err(e) = written {
-        if !app.stop_fail_closed(&row, "sweep").await {
-            error!(client = %row.client, sandbox = %row.name, row_profile = %profiles::network_text(&cur.list, &cur.names), asked_profile = %profiles::network_text(&list, &new_names),
-                   "a profile change's row was not written and the guest could not be stopped: its proxy allows what the asked profile does while its row says the other; stop or revoke it by hand");
-        }
-        return Err(e.into());
-    }
+    let (profile_text, names_text) = (profiles::encode(&list), profiles::encode_names(&new_names));
+    super::swap_network(app, &row, &new, super::Change::Asked, "a profile change", Some(&mut meta.timings), |db| {
+        db.network_changed(row.id, &profile_text, names_text.as_deref(), since)
+    })
+    .await?;
     if row.tainted && !cur.off_deny_all() && since.is_some() {
         app.tainted_open(&ctx.client, &row.name, &list, &new_names, "moved off deny-all");
     }

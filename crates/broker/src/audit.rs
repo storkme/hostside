@@ -47,7 +47,10 @@ pub mod kind {
     /// client is `drain::AUDIT_CLIENT`).
     pub const DRAIN: &str = "drain";
 
-    pub const ALL: [&str; 20] = [
+    /// A named network grant given, withdrawn or ended (proposal 0019; `action` says which).
+    pub const NETWORK_GRANT: &str = "network_grant";
+
+    pub const ALL: [&str; 21] = [
         COMMAND,
         FILES_PUT,
         FILES_GET,
@@ -68,6 +71,7 @@ pub mod kind {
         CONNECTION,
         CONNECTION_TOTAL,
         DRAIN,
+        NETWORK_GRANT,
     ];
 }
 
@@ -97,6 +101,7 @@ pub fn of_op(op: &str) -> Option<&'static str> {
         "stream" => kind::STREAM,
         "environment_put" => kind::ENVIRONMENT_PUT,
         "environment_delete" => kind::ENVIRONMENT_DELETE,
+        "network_grant_put" | "network_grant_delete" => kind::NETWORK_GRANT,
         _ => return None,
     })
 }
@@ -528,9 +533,10 @@ pub fn fit_env_names(details: &mut Value, max: usize) {
 /// size) behind. The core fields (`argv`, `root`, `secret_shape`, `widened`, `profiles`,
 /// `grants`, `by`, `held`, the command's end, ...) are each bounded on their own and are never
 /// touched: a request cannot make a row that wipes them.
-pub const TRIMMABLE: [&str; 16] = [
+pub const TRIMMABLE: [&str; 17] = [
     "scopes",
     "limits",
+    "network",
     "from_allow",
     "to_allow",
     "allow",

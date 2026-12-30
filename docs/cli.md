@@ -835,13 +835,16 @@ hosts), with hosts of your own as `new --allow` takes
 them (at least one `PROFILE`, `--allow` or `--add-allow`; `--allow` alone is
 `deny-all` and those hosts). A change states the sandbox's whole network: `profile` without
 `--allow` leaves it no hosts of its own, so `hostside profile BOX
-deny-all` closes everything. `--add-allow HOST` (repeated) keeps the profiles
+deny-all` closes everything. It withdraws the sandbox's named network grants
+too (`open`, below), and stderr names them. `--add-allow HOST` (repeated) keeps the profiles
 and hosts of its own the sandbox has and adds these; with a `PROFILE` or
 `--allow` it is a usage error (exit 2). The broker judges the result as any
 profile change. After the sandbox line, stderr says `hostside: dev-1: added
 to its own hosts: files.example.com`, and for a name that was among them
 `hostside: dev-1: already among its own hosts: api.example.com` (exit 0).
 A host a profile already allows is added to its own all the same.
+On a sandbox with named network grants `--add-allow` changes nothing and exits
+1: `open` adds hosts beside them.
 `--add-allow` reads the sandbox, then writes: a change another command makes
 in between is written over. The capability grants (`--grant NAME`, repeated, or
 `--grant-set NAME`, or `--no-grants`; `--for DURATION` with `--grant` gives
@@ -867,6 +870,24 @@ hostside profile dev-1 deps-rust github
 hostside profile dev-1 github --allow api.example.com
 hostside profile dev-1 --add-allow files.example.com
 hostside extend dev-1 15m
+```
+
+**`open BOX NAME [--profile P]... [--allow HOST]... (--for DURATION | --until TIME|withdrawn)`**,
+**`close BOX NAME`**: a named network grant (SPEC.md, *Network grants*). A host
+is open while any grant covers it, so `close`, or a grant's end, closes only
+what no other grant covers. `open` always states the end: `--for` takes a
+duration as `extend` does, `--until` a time as `hostside show` prints one, or
+`withdrawn` for no end. Giving a name again replaces that grant, which is also
+how one is extended. `close BOX default` closes what the sandbox's profile
+gives. A client on `widen = "own-profiles"` gives grants of its own profiles
+(`--profile`) and names no hosts, and one on `tighten-only` gives none (exit 1
+for a refusal). Each prints the sandbox line, as `profile` does, with the whole
+network. `hostside show` prints each grant on its own line with its end.
+
+```sh
+hostside open dev-1 lookup --allow x.example.com --for 15m
+hostside open dev-1 reports --allow x.example.com --allow z.example.com --until withdrawn
+hostside close dev-1 reports
 ```
 
 **`stop BOX`**, **`resume BOX`** (also `start BOX`, its alias), **`rm BOX`**: stop it (it prints what the

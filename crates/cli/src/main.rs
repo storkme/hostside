@@ -514,12 +514,13 @@ async fn notices_of(c: &Client, name: &str, wait_ms: Option<u64>) -> Result<Valu
     }
 }
 
-/// The host names of its own that a sandbox has now, or none when it has none or the read does
-/// not answer.
-async fn own_hosts_of(c: &Client, name: &str) -> Vec<String> {
-    match c.json(Method::GET, &sb(name, ""), None).await {
-        Ok((v, _)) => v.get("allow").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default(),
-        Err(_) => Vec::new(),
+/// The host names of its own that a sandbox's profile change would take away, and its named
+/// network grants. `allow` on the object is every grant's, so where the object has `network` the
+/// hosts are `default`'s.
+fn own_and_grants(v: &Value) -> (Vec<String>, Vec<String>) {
+    match v.get("network").and_then(Value::as_object) {
+        Some(n) => (strings(n.get("default").and_then(|d| d.get("allow"))), n.keys().filter(|k| *k != "default").cloned().collect()),
+        None => (strings(v.get("allow")), Vec::new()),
     }
 }
 
@@ -1174,7 +1175,10 @@ async fn profile_set(c: &Client, name: &str, profiles: &[String], allow: &[Strin
     // A change states the whole network: it takes away the host names of the sandbox's
     // own that it does not repeat. Say which, when it did (advisory: read before the
     // change, and nothing is said if that read does not answer).
-    let mut taken = own_hosts_of(c, name).await;
+    let (mut taken, grants) = match c.json(Method::GET, &sb(name, ""), None).await {
+        Ok((v, _)) => own_and_grants(&v),
+        Err(_) => Default::default(),
+    };
     taken.retain(|h| !allow.iter().any(|a| a.eq_ignore_ascii_case(h)));
     let (v, bytes) = c.json(Method::PUT, &sb(name, "/profile"), Some(&body)).await?;
     if json_out {
@@ -1185,6 +1189,9 @@ async fn profile_set(c: &Client, name: &str, profiles: &[String], allow: &[Strin
     if !taken.is_empty() {
         eprintln!("hostside: {name}: taken from its own hosts: {}; --add-allow puts them back", taken.iter().map(|h| hostside_frame::escape_terminal(h)).collect::<Vec<_>>().join(", "));
     }
+    if !grants.is_empty() {
+        eprintln!("hostside: {name}: its network grants are withdrawn: {}", grants.iter().map(|g| hostside_frame::escape_terminal(g)).collect::<Vec<_>>().join(", "));
+    }
     Ok(0)
 }
 
@@ -1194,6 +1201,12 @@ async fn profile_add(c: &Client, name: &str, hosts: &[String], json_out: bool) -
     // whole; the broker judges it as any profile change. Names compare as it keeps
     // them, in lower case.
     let (v, _) = c.json(Method::GET, &sb(name, ""), None).await?;
+    // A profile change removes every named grant, and `profiles` and `allow` say theirs too.
+    let (_, grants) = own_and_grants(&v);
+    if !grants.is_empty() {
+        let name = hostside_client::display::escape_display(name);
+        return Err(Error::other(format!("{name} has network grants ({}), which a profile change would withdraw: hostside open {name} NAME --allow HOST adds hosts beside them; nothing was changed", grants.join(", "))));
+    }
     let profiles = strings(v.get("profiles"));
     if profiles.is_empty() {
         // Sending the hosts alone would put the sandbox on deny-all.
@@ -1581,6 +1594,24 @@ async fn run(g: &Global, cmd: Cmd) -> Result<i32, Error> {
             };
             show!(Method::POST, sb(&name, "/extend"), Some(&json!({"ms": ms})), show::changed)
         }
+        Cmd::Open { name, grant, profiles, allow, for_ms, until } => {
+            let mut body = json!({});
+            match profiles.as_slice() {
+                [] => {}
+                [one] => body["profile"] = json!(one),
+                more => body["profiles"] = json!(more),
+            }
+            if !allow.is_empty() {
+                body["allow"] = json!(allow);
+            }
+            match (for_ms, until) {
+                (Some(ms), _) => body["for_ms"] = json!(ms),
+                (None, Some(t)) => body["until"] = json!(t),
+                (None, None) => unreachable!("clap requires --for or --until"),
+            }
+            show!(Method::PUT, sb(&name, &format!("/network/grants/{}", pct(&grant, false))), Some(&body), show::changed)
+        }
+        Cmd::Close { name, grant } => show!(Method::DELETE, sb(&name, &format!("/network/grants/{}", pct(&grant, false))), None, show::changed),
         Cmd::Profile { name, profiles, allow } => profile_set(&c, &name, &profiles, &allow, json_out).await,
         Cmd::ProfileAdd { name, hosts } => profile_add(&c, &name, &hosts, json_out).await,
         Cmd::Grants { name, sel, for_ms } => {

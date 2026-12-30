@@ -346,7 +346,9 @@ bodies noted.
 | POST | `/v1/sandboxes/{name}/stop` | | the sandbox object plus `usage` for the session just stopped: `{"active_cpu_ms", "cpu_wait_ms", "mem_peak_bytes", "duration_ms", "ingress_bytes", "egress_bytes"}` (null fields if nothing ran; `active_cpu_ms` alone null if the runner never read the session's CPU; `cpu_wait_ms` null if it is not known, below; `mem_peak_bytes` null if it is not known, below); a persistent one keeps its workspace. `broker_upstream` (502, `upstream_code` `internal`) with the sandbox `stopped` when the host could not write its disk to the drive: the end is recorded as any, and a second stop answers 200 |
 | POST | `/v1/sandboxes/{name}/resume` | optional `{"disk_mib": n}` (`disk_mb`, the old name, kept for now), `timeout_ms` (the new session's length, judged as a create's; a sandbox already running refuses it: see *Resume*), `task` (the sandbox's new label, judged as a create's: see *Resume*), and `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}` (a selection of the stored grants; see *Resume*; a trusted client with no `widen` excepted: *Trusted clients*), `wait_ms` (see *Waiting for room*), `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*), `for_ms` or `until` beside `grants` (see *A grant with a time limit*) and `own` (a trusted client's own capabilities for the session a resume boots; see *A client's own capabilities*) | the sandbox object, booted on its kept workspace (see *Resume*); `broker_held` (409) while an operator holds it (*Control socket*); `broker_protected` (409) while it is protected (*Protected sandboxes*) |
 | POST | `/v1/sandboxes/{name}/extend` | `{"ms": n}` | the sandbox object; clamped, and refused once the session has reached its maximum lifetime (see *Limits*) |
-| PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts* |
+| PUT | `/v1/sandboxes/{name}/profile` | `{"profile": "<name>"}` or `{"profiles": ["<name>"…]}`, and for a client that may name its own, `"allow": ["<host>"…]` beside or in place of them (the body states the whole network: it sets `default` and removes every named grant) | the sandbox object; see *Network*, *Profiles that compose*, *A client's own hosts*, *Network grants* |
+| PUT | `/v1/sandboxes/{name}/network/grants/{grant}` | `profile` or `profiles`, `allow`, and `for_ms` or `until` (a time or `"withdrawn"`) | the sandbox object; gives or replaces one named grant: see *Network grants* |
+| DELETE | `/v1/sandboxes/{name}/network/grants/{grant}` | | the sandbox object; withdraws it, `broker_not_found` (404) when it is not there: see *Network grants* |
 | PUT | `/v1/sandboxes/{name}/grants` | `{"grants": ["<name>"…]}` or `{"grant_set": "<name>"}`, and optionally `narrow` (see *Narrowing a grant's scope*), `limits` (see *Limits for one sandbox*) and, beside `grants`, `for_ms` or `until` (see *A grant with a time limit*) | the sandbox object; see *Capabilities* |
 | PUT | `/v1/sandboxes/{name}/own/keys` | the sandbox's own part as its client has it now: `{"upstreams": {…}, "capabilities": {…}, "keys": {"<upstream>": "<key>"}}` | 204; replaces all keys of the running session's own part when its definitions are the ones the sandbox holds; see *A client's own capabilities* |
 | PUT | `/v1/sandboxes/{name}/protected` | `{"protected": true}` or `{"protected": false}` | the sandbox object; see *Protected sandboxes* |
@@ -2743,7 +2745,8 @@ time there.
 **A change states the whole network.** `PUT …/profile` takes one profile key,
 `allow`, or both, and nothing else (`broker_bad_request` otherwise, before the
 sandbox's turn, as before). What the body states replaces the sandbox's
-profiles and its hosts together, as a create states both:
+profiles and its hosts together, as a create states both, and removes every
+named grant (*Network grants*):
 
 - `{"profile": "deps-rust", "allow": ["api.example.com"]}` is that profile
   and that name;
@@ -2836,6 +2839,83 @@ upload is not refused under hosts, as under any allowlist; `allow-all` cannot
 be stated by hosts (check 4). A name a caller opens is open to everything in
 that sandbox, and to any credential the caller let into a command's `env`
 (proposal 0014, `K-127`).
+
+### Network grants
+
+*Proposal 0019, stage 1 (HS-354).* A sandbox holds any number of **network
+grants**. Each has a name, its hosts (profiles, hosts of the client's own, or
+both) and an end. **A host is open while any grant covers it.** Each grant
+ends, or is withdrawn, alone: connections to a host another grant still
+covers are not touched. A grant is never merged into another.
+
+```
+PUT    /v1/sandboxes/my-app-1/network/grants/lookup
+       {"allow": ["x.example.com"], "for_ms": 900000}
+PUT    /v1/sandboxes/my-app-1/network/grants/reports
+       {"allow": ["x.example.com", "z.example.com"], "until": "withdrawn"}
+DELETE /v1/sandboxes/my-app-1/network/grants/reports
+```
+
+- **The grant `default`** is what `profile`, `profiles` and `allow` give, on a
+  create or with `PUT …/profile`, with its limit and clock as before (*The
+  limit*). It is shown, and `DELETE …/network/grants/default` closes it as the
+  sweep does. The new calls can't write it.
+- **`PUT …/profile` states the whole network:** it sets `default` and removes
+  every other grant.
+- **The body** of a `PUT` is `profile` or `profiles`, and `allow`, judged as a
+  profile change's (*Profiles that compose*, *A client's own hosts*), and its
+  end: `for_ms` (whole ms above 0, at most a year), or `until` with a time as
+  the sandbox object shows one (not passed, at most a year away) or
+  `"withdrawn"`. Exactly one of the two; a body without an end is refused. A
+  profile that is `deny-all` or allows every host can't be in a named grant.
+- **The name** is 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter or a
+  digit, and not `default`. Sending a name again replaces that grant; this is
+  also how one is extended. Both calls answer the sandbox object; a `DELETE`
+  of a name the sandbox does not hold is `broker_not_found` (404).
+- **At most** 32 named grants, and 100 different hosts in all with `default`.
+- **Who:** a client that may open its network on a running sandbox: a trusted
+  one with no `widen` written (*Trusted clients*), and one whose `widen` is
+  `own-profiles`, for the profiles its config gives it and never for hosts of
+  its own. A client on `tighten-only` is `broker_refused` (403), and so is a
+  call on a sandbox an operator revoked. A grant's end is the client's to say:
+  a profile's `open_secs` is the limit of `default` alone. (An `own-profiles`
+  client could already start that clock again, by `deny-all` and back.) A grant the config no
+  longer allows (its client's `widen`, trust or profile changed) is over when
+  the broker starts on that config, whatever its end. A running sandbox with
+  named grants is sent its hosts again then, so one taken out of a profile
+  closes too.
+- **A create** takes the same as `"network": {"<name>": {...}}`. A copy has only
+  the grants its own create states; an environment keeps `default` alone.
+- **A stop** keeps the grants, and the calls work on a stopped sandbox (only its
+  row is written). Their times run on while it is stopped; a resume never boots
+  one that has ended. An extend changes no grant. An operator's revoke removes
+  every grant.
+- **Ends:** a named grant ends on time by the timer that ends a capability's
+  (*A grant with a time limit*), and at a broker's start before a request is
+  served. `default` ends at the sweep: the network is then what the named
+  grants leave, never nothing while they stand.
+- **Fail closed:** every change of a running network is made under the
+  sandbox's turn, through the proxy's names swap. A runner's 5xx or no answer
+  stops the guest. So does any failure of an end by time or of the sweep's cut,
+  and a change the runner made whose row is not written (but the sweep's cut
+  of a sandbox with no named grant, which the next pass makes again). A
+  stopped sandbox whose last boot has no known answer is stopped at the runner
+  before its row is changed.
+- **The warning** comes `network_warn_secs` before a host really closes and
+  names the hosts: `{"type": "warning", "action": "end_grant", "grants":
+  ["lookup"], "hosts": [...], "in_min": 4}`, and at the end `done` with the same
+  action. A grant that ends while others cover its hosts gives no warning and
+  no notice; one given for less than the warning time gives no warning. With
+  named grants standing, `default`'s `cut_network` notices carry `hosts`, the
+  hosts that close (left out when `default` allowed every host), and none is
+  sent while the named grants cover them all.
+- **Shown:** `profiles` and `allow` on the sandbox object say the whole network,
+  every grant's. `network` holds each grant by name, in the shape a create
+  takes, with `until`: a time, or `"withdrawn"`; `default`'s is the end of its
+  clock, or null while the sandbox is stopped. `network` is shown to a trusted
+  client with no `widen` written, and on any sandbox that holds a named grant. The audit has a
+  `network_grant` row for each grant a call gives, withdrawn or ended
+  (`action`); the grants a create gives are in its own row, under `network`.
 
 ## Resume
 
@@ -4204,7 +4284,7 @@ first pass. Before an idle stop it reads the sandbox's `GET /v1/vms/{id}/network
 | stopped with a boot the broker asked for and never heard back about (`boot_asked_ms`), whose guest its runner has stopped | record its end as a stray's (its usage ledgered, its `session` audit row), once — an end the runner has none of (a stopped guest never gains one it does not have) recorded as the lost usage `hostside_usage_lost_total` counts, so nothing waits for ever; a boot that never got as far as running records nothing, and only the mark is cleared. A resume of the row, a delete of it, and a `PUT /v1/environments/{name}` of it (settled just before its seal, *Environments*) settle the mark first, the same way, stopping the guest if it still runs; a resume or a `PUT` that cannot settle it yet is refused (the resume as its start would be, the `PUT` as its seal's `conflict`); the mark and the end it waits for are written together or not at all | none; metric |
 | idle 10 min (*Idle*: no broker call open, no running command, and no network count risen since the sweep's last look) | stop (a persistent one keeps its workspace) | `stopped` (reason `idle`, with `persistent`) |
 | stopped and not persistent (by any path: idle, timeout, the client's own stop) | delete it, if it is still there: the sweep deletes the stopped sandboxes that are not kept that it finds (*Resume*); a non-persistent sandbox has nothing to resume. Its console and its network counts are kept until its `logs_until` (*The console*, *The network counts*) | none |
-| off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`, and a sandbox's own hosts as one without it: *A client's own hosts*) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all` (`PUT …/names`; no readback), its own hosts cleared; if the runner will not, stop it; stored grants are left alone. A cut the database does not take is made again by the next pass, and told by the one whose row says it | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
+| off `deny-all` for 15 min (`[sweep].network_open_secs`, or the profile's own `open_secs` in its place; on a list, the smallest of its profiles', a profile since removed from the config counting as one without `open_secs`, and a sandbox's own hosts as one without it: *A client's own hosts*) of **wall-clock** time since it last left `deny-all`, whatever the activity | switch to `deny-all`, or to what the sandbox's named grants leave (*Network grants*) (`PUT …/names`; no readback), its own hosts cleared; if the runner will not, stop it; stored grants are left alone. A cut the database does not take is made again by the next pass, and told by the one whose row says it | `warning` `network_warn_secs` (5 min) before, then `done` (action `cut_network`); `stopped` (reason `sweep`) for the stop |
 | persistent and unused past its effective `persistent_unused_secs` (the client's own, else `[sweep]`'s; 0 — the default — disables idle expiry), or stopped past its kept workspace's expiry; never one an operator holds (*Control socket*), nor one its client protected (*Protected sandboxes*) | delete it and its workspace; its console and its network counts are kept until its `logs_until` | `warning` a day before, then `done` (action `delete`, with `logs_until`) |
 | a disk awaiting deletion (an environment replaced or deleted whose runner did not delete its disk then) | delete it on its runner, its console kept until the row's `logs_until` when that is still to come (*Environments*, *Consoles*); the runner's `204` settles it, and its `not_found` (that code, not any 404) counts as deleted, while any other answer leaves the row for the next pass; one on a runner no longer in config is left, with an error in the log. The pass first takes the client's environments lock whole, waiting at most 30 s, else leaves it to the next pass | none |
 | a runner under disk pressure (its `disk_reclaim_below_bytes` / `disks_reclaim_above_bytes`) | delete its stopped, evictable persistent sandboxes, least-recently-used first, then its clients' environments, least recently used first (*Environments under disk pressure*, below), then the client's protected sandboxes (*Protected sandboxes*), until the target (`disk_reclaim_target_bytes` / `disks_reclaim_target_bytes`, defaulting to the trigger) is reached, or the pass's `disk_reclaim_max_per_sweep` is hit; never one used more recently than `disk_reclaim_min_age_secs`, or of a client with `evictable = false`, or held by an operator (*Control socket*), or whose disk this pass's list does not show on its own runner (a runner that did not answer its list has none reclaimed): another runner would answer the delete as done, and the disk would be given up where it is; the runner's health is read again after each delete, so the space really freed is what stops it | `done` (action `delete`, reason `disk_pressure`) for a sandbox; `environment_deleted` (reason `disk_pressure`) for an environment |
@@ -4460,8 +4540,8 @@ notice is its own business.
 
 - Types:
   - `reminder`;
-  - `warning` and `done`, each with an `action` of `cut_network`, `delete`
-    or `cmd_finished`; a `done` with `action: delete` and `reason:
+  - `warning` and `done`, each with an `action` of `cut_network`, `end_grant`
+    (*Network grants*), `delete` or `cmd_finished`; a `done` with `action: delete` and `reason:
     "disk_pressure"` is a disk-pressure eviction (a plain time delete
     carries no `reason`);
   - `stopped`, with a `reason` of `timeout`, `idle`, `sweep`, `crash` (the
@@ -4502,7 +4582,8 @@ notice is its own business.
   carries them by the key rule (*Profiles that compose*): `profiles`
   always, `profile` beside it when the list has one name. A `warning` of
   `cut_network` names the list the sandbox is on; a `done` of
-  `cut_network` or `cut_grants` names `deny-all`, the list it is on after.
+  `cut_network` or `cut_grants` names the list it is on after: `deny-all`,
+  or what its named grants leave (*Network grants*).
 - **Fields are broker-made only:** IDs, times, counts, enums, exit codes,
   and sandbox and environment names, which the client may choose. They never carry
   command output, filenames, or anything else from inside a sandbox.
@@ -4824,7 +4905,7 @@ logs, a console, network counts), kills and notices are not kept:
 
 | `kind` | `details` |
 |---|---|
-| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), and `allow`, the sandbox's own hosts, when it has any (*A client's own hosts*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `limits` (by grant, when the create gave any: *Limits for one sandbox*), `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
+| `create` | `profiles` and `profile`, by the key rule (*Profiles that compose*), and `allow`, the sandbox's own hosts, when it has any (*A client's own hosts*), `persistent`, `vcpus`, `mem_mb`, `disk_mb` (a copy's is its source's, or the size it was grown to), `timeout_ms`, `task`, `env_names`, selected `grants`, `limits` (by grant, when the create gave any: *Limits for one sandbox*), `network`, its named network grants (*Network grants*), `git` (`url`, `revision`, `depth`) or `from` (the source's name) or `environment` (`{"name", "build"}`: the environment and the build copied); `undone` when its client hung up and the broker deleted it; for a trusted client, `widened: true` for a copy or a create from an environment wider than its source (with no `widen`), and `secret_shape`, `secret_shape_in: "env"` and `secret_shape_env` for a shape in its `env` (*Trusted clients*, below the table) |
 | `command` | `cmd` (`c-<n>`), `argv` (the array bounded by its serialized JSON size, 4096 bytes, a last word cut on a character boundary; then `argv_bytes`, the words' raw byte count, and `argv_truncated: true`), `cwd`, `root` (`sudo`), `env_names`, `detach`, `timeout_ms`; for a trusted client's command with a secret shape, `secret_shape`, `secret_shape_in` and, for `env`, `secret_shape_env`, with each matching span of `argv` written `[secret]` (below the table); at its end, filled in by whoever records it (the stream, a wait, the watcher, a stop): `outcome` (`refused: <code>` for the agent's refusal, `unknown` when the exec was sent and its answer never came whole: it may have run), `ended_ms`, `duration_ms`, `exit_code`, `signal`, `oom`, `capped`, `log_full`, `lost` |
 | `files_put` | `path` (the directory it unpacked into), `size` (the tar.gz's bytes); `secret_shape` and, when the file is known, `secret_shape_file`, for an upload taken with a secret shape in it (*The check on uploads*) |
 | `files_get` | `path`, `size` (the bytes the broker actually forwarded, never the size the agent announced), and `aborted: true` when the transfer ended without the agent's `end` frame and its announced byte count — a read that was aborted mid-body or stalled, for example (*Files*) |
@@ -4842,6 +4923,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `own_keys` | a successful key renewal: `upstreams`, the renewed upstream names sorted; never keys (*A client's own capabilities*) |
 | `stream` | the target `unix` path or `port`; never its bytes |
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
+| `network_grant` | a named network grant given, withdrawn or ended (*Network grants*): `grant` (its name), `action` (`given`, `withdrawn` or `ended`), its hosts by the key rule, `until` (a time or `"withdrawn"`; none for `default` withdrawn), and `replaced: true` for a grant sent again |
 | `drain` | the operator's drain switch turned on, replaced or off (*Draining a host*); its client is `(control)` and its `sandbox` null: `by: "control"`, `on` (true or false), `since`, `until` (RFC 3339), `reason` (text or null), and `for_secs` and `replaced: true` where they apply. A switch that ran out by itself writes no row |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
@@ -4867,7 +4949,7 @@ logs, a console, network counts), kills and notices are not kept:
   `env_names_count` give the original count. A row over the bound of 32 KiB is
   brought back under it field by field, its largest bulky optional field first
   (`scopes`, `limits`, `from_allow`, `to_allow`, `allow`, `own`, `own_granted`,
-  `until`, `from`, `to`, `from_profiles`, `to_profiles`, `secret_env_allowed`,
+  `network`, `until`, `from`, `to`, `from_profiles`, `to_profiles`, `secret_env_allowed`,
   `names`, `caps`, `env_names` — none of them a security decision's own
   record), each removed one leaving `<field>_truncated: true` and
   `<field>_bytes` (its whole size) and nothing else of the row touched, so the

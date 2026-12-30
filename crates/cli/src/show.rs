@@ -448,6 +448,20 @@ pub fn sandbox(b: &Value) -> String {
     if let Some(a) = b.get("allow").filter(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
         add("allow", names(Some(a)).unwrap_or_default());
     }
+    // Each network grant (proposal 0019), with its end: a time, `withdrawn`, or `-` for a
+    // `default` whose clock does not run (a stopped sandbox).
+    if let Some(net) = b.get("network").and_then(Value::as_object) {
+        for (grant, g) in net {
+            let mut hosts: Vec<String> = g.get("profiles").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+            hosts.extend(g.get("allow").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default());
+            let until = match g.get("until").and_then(Value::as_str) {
+                Some("withdrawn") => "until withdrawn".to_string(),
+                Some(t) => format!("until {t} ({})", when(t)),
+                None => "until -".to_string(),
+            };
+            add(&format!("grant {}", hostside_client::display::escape_display(grant)), hostside_client::display::escape_display(&format!("{}, {until}", hosts.join("+"))));
+        }
+    }
     if let Some(g) = granted(b) {
         add("grants", g);
     }
@@ -1518,6 +1532,18 @@ mod tests {
     /// HS-199: `hostside status` says when the client may not send capabilities of its own, from
     /// the same shared condition `supply.rs` uses (`preflight::may_own`), and prints no line when
     /// it may.
+    #[test]
+    fn show_prints_each_network_grant_with_its_end() {
+        let t = sandbox(&json!({"name": "dev-1", "status": "running", "profiles": ["github"], "allow": ["x.example.com"],
+                               "network": {"default": {"profiles": ["github"], "profile": "github", "until": null},
+                                           "lookup": {"allow": ["x.example.com"], "until": "2026-12-30T12:15:00Z"},
+                                           "reports": {"allow": ["x.example.com", "z.example.com"], "until": "withdrawn"}}}));
+        let lines: Vec<String> = t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        assert!(lines.contains(&"grant default github, until -".to_string()), "{t}");
+        assert!(lines.iter().any(|l| l.starts_with("grant lookup x.example.com, until 2026-12-30T12:15:00Z (")), "{t}");
+        assert!(lines.contains(&"grant reports x.example.com+z.example.com, until withdrawn".to_string()), "{t}");
+    }
+
     #[test]
     fn status_own_capabilities_line_matches_may_own() {
         let own_line = |v: &Value| -> Option<String> {

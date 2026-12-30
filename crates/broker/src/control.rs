@@ -110,7 +110,7 @@ async fn to_its_end(
 /// runner's or the guest's side.
 async fn list(app: &Arc<App>) -> Result<Response, BrokerError> {
     let rows = app.db().list_active_all()?;
-    let all: Vec<Value> = rows.iter().map(controlled).collect();
+    let all: Vec<Value> = rows.iter().map(|r| controlled(app, r)).collect();
     Ok(Json(json!({"sandboxes": all})).into_response())
 }
 
@@ -165,7 +165,7 @@ async fn delete_environment(app: &Arc<App>, client: &str, name: &str, body: Body
 }
 
 /// A sandbox as the control socket shows one.
-fn controlled(r: &Row) -> Value {
+fn controlled(app: &App, r: &Row) -> Value {
     let mut o = json!({
         "name": r.name,
         "client": r.client,
@@ -195,8 +195,9 @@ fn controlled(r: &Row) -> Value {
     if !own.is_empty() {
         o["own"] = json!(own);
     }
-    // The stored list, by the key rule (SPEC.md, *Profiles that compose*).
-    profiles::with_keys(o, &profiles::decode(&r.profile), &profiles::decode_names(r.allow.as_deref()))
+    // The whole network, every grant's, by the key rule (SPEC.md, *Profiles that compose*).
+    let whole = crate::net_grants::now(&app.cfg, r);
+    profiles::with_keys(o, &whole.list, &whole.names)
 }
 
 /// A live revoke: the running guest's `hostside-proxy` slammed to deny-all (which
@@ -341,8 +342,8 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
     } else {
         row
     };
-    let prev = row.profile.clone();
-    let prev_allow = row.allow.clone();
+    // The whole network, every grant's (proposal 0019): a revoke removes them all.
+    let prev_net = network_before(app, row);
     let prev_grants = row.grant_names();
     // The names of the client's own capabilities the session has (proposal 0013): the runner takes
     // them back with the grants, and the answer and the audit row name them when there were any.
@@ -407,11 +408,11 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
                 recorded = false;
             }
         };
-        let changed = prev != "deny-all" || prev_allow.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
+        let changed = prev_net.is_some() || !prev_grants.is_empty() || !prev_own.is_empty() || !row.revoked;
         if failure.is_some() || failed {
             record(kind::PROFILE, revoke_applied(row));
         } else if changed {
-            record(kind::PROFILE, revoked_to_deny_all(&prev, prev_allow.as_deref()));
+            record(kind::PROFILE, revoked_to_deny_all(prev_net.as_ref()));
         }
         if !prev_grants.is_empty() || !prev_own.is_empty() {
             record(kind::GRANTS, revoked_grants(&prev_grants, &prev_own));
@@ -430,7 +431,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
         }
         // After a failure the row is closed already: what it was on is in the failure's row, and
         // where that row was not stored, or does not know, the client is not told (HS-300).
-        if prev != "deny-all" || prev_allow.is_some() || failure.as_ref().is_some_and(had_network) {
+        if prev_net.is_some() || failure.as_ref().is_some_and(had_network) {
             let body = json!({"type": "done", "action": "cut_network", "sandbox": row.name, "by": "control"});
             app.notice(&row.client, deny_all_keys(body));
         } else if !prev_grants.is_empty() || !prev_own.is_empty() || failure.as_ref().is_some_and(had_grants) {
@@ -465,7 +466,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
                 // Still owed, to the sweep: the guest may hold what the row says is gone (HS-294).
                 app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(row.id, Owed::Failed);
                 if !(retry && failure.is_some()) {
-                    app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(row));
+                    app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(app, row));
                 }
             }
             return Err(BrokerError::upstream(format!(
@@ -540,7 +541,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
 
 /// The row was revoked already and holds nothing a revoke would take.
 fn already_revoked(row: &Row) -> bool {
-    row.profile == "deny-all" && row.allow.is_none() && row.grant_names().is_empty() && row.own_names().is_empty() && row.revoked
+    row.profile == "deny-all" && row.allow.is_none() && row.net_grants.is_none() && row.grant_names().is_empty() && row.own_names().is_empty() && row.revoked
 }
 
 /// The audit and the count of a revoke that had no guest to swap, from what the row (`row`, as
@@ -549,13 +550,14 @@ fn audit_revoked(app: &App, row: &Row) -> bool {
     let changed = !already_revoked(row);
     if changed {
         let (prev_grants, prev_own) = (row.grant_names(), row.own_names());
-        if row.profile != "deny-all" || row.allow.is_some() {
+        let prev_net = network_before(app, row);
+        if prev_net.is_some() {
             app.audit(
                 &row.client,
                 Some(&row.name),
                 kind::PROFILE,
                 None,
-                revoked_to_deny_all(&row.profile, row.allow.as_deref()),
+                revoked_to_deny_all(prev_net.as_ref()),
             );
         }
         if !prev_grants.is_empty() || !prev_own.is_empty() {
@@ -574,22 +576,34 @@ fn deny_all_keys(o: Value) -> Value {
 
 /// A revoke's audit of the profile change: the stored list before, `deny-all` after, by the
 /// key rule, and `by: "control"`.
-fn revoked_to_deny_all(prev: &str, prev_allow: Option<&str>) -> Value {
-    let mut d = profiles::change_keys(&profiles::decode(prev), &profiles::decode_names(prev_allow), &["deny-all".to_string()], &[]);
+fn revoked_to_deny_all(prev: Option<&(Vec<String>, Vec<String>)>) -> Value {
+    let deny = vec!["deny-all".to_string()];
+    let (list, names) = prev.map(|(l, n)| (l.as_slice(), n.as_slice())).unwrap_or((&deny, &[]));
+    let mut d = profiles::change_keys(list, names, &deny, &[]);
     d.insert("by".into(), json!("control"));
     Value::Object(d)
+}
+
+/// What a revoke takes of the network: the whole of it, `default` and every named grant, as
+/// lists for its records; `None` when the row holds no grant that opens anything.
+fn network_before(app: &App, row: &Row) -> Option<(Vec<String>, Vec<String>)> {
+    (crate::net_grants::default_open(row) || row.net_grants.is_some()).then(|| {
+        let whole = crate::net_grants::now(&app.cfg, row);
+        (whole.list, whole.names)
+    })
 }
 
 /// The audit of a revoke the runner took neither as a cut nor as a stop (HS-294), from the row as
 /// it was before: what the guest may still hold, under `from*`, `grants` and `own`, and never a
 /// `to`, which would read as a change made. A row an earlier revoke closed says nothing of what
 /// the sandbox was on before that one, so its record says `already_revoked` in place of it.
-fn revoke_failed(row: &Row) -> Value {
+fn revoke_failed(app: &App, row: &Row) -> Value {
     let mut d = json!({"by": "control", "reason": REVOKE_FAILED, "session": row.session_id});
     if row.revoked {
         d["already_revoked"] = json!(true);
     } else {
-        let from = profiles::change_keys(&profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), &[], &[]);
+        let whole = crate::net_grants::now(&app.cfg, row);
+        let from = profiles::change_keys(&whole.list, &whole.names, &[], &[]);
         for (k, v) in from.into_iter().filter(|(k, _)| k.starts_with("from")) {
             d[k] = v;
         }

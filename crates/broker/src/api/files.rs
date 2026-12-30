@@ -5,7 +5,7 @@ use crate::audit::kind;
 use crate::config::Profile;
 use crate::db::Row;
 use crate::error::BrokerError;
-use crate::{agent, profiles, rules};
+use crate::{agent, rules};
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,7 +17,7 @@ use tracing::info;
 pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: Body) -> Result<Response, BrokerError> {
     let app = &ctx.app;
     let a = app.client(&ctx.client);
-    if profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref()).union == Profile::AllowAll {
+    if crate::net_grants::now(&app.cfg, &row).union == Profile::AllowAll {
         return Err(BrokerError::refused(
             "files can't be written while the network is allow-all",
         ));
@@ -71,7 +71,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
     let row = {
         let (_held, row) = locked(ctx, &row).await?;
         session(&row)?;
-        if profiles::now(&app.cfg, &ctx.client, &row.profile, row.allow.as_deref()).union == Profile::AllowAll {
+        if crate::net_grants::now(&app.cfg, &row).union == Profile::AllowAll {
             return Err(BrokerError::refused(
                 "files can't be written while the network is allow-all",
             ));
@@ -79,7 +79,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
         // Recorded before the write, so one that fails part-way still counts.
         if a.uploads_taint && app.db().taint(row.id)? {
             info!(client = %ctx.client, sandbox = %row.name, "tainted: an upload from its client");
-            let off_deny = app.off_deny_all(&ctx.client, &row.profile, row.allow.as_deref());
+            let off_deny = app.off_deny_all(&row);
             // The menu's grants alone: a granted name of the client's is no menu grant, egress or not
             // (proposal 0016, `R-88`).
             if off_deny || a.has_egress_grant(&row.menu_grants()) {
@@ -88,7 +88,8 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
                 } else {
                     "an upload while holding an egress grant"
                 };
-                app.tainted_open(&ctx.client, &row.name, &profiles::decode(&row.profile), &profiles::decode_names(row.allow.as_deref()), how);
+                let whole = crate::net_grants::now(&app.cfg, &row);
+                app.tainted_open(&ctx.client, &row.name, &whole.list, &whole.names, how);
             }
         }
         row

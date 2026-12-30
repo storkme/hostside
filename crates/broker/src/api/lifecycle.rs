@@ -64,7 +64,7 @@ pub(super) async fn stop(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Respons
     }
     let stopped_row = app.row(row.id)?;
     let show_grants = app.client(&ctx.client).has_caps() || !stopped_row.grant_names().is_empty();
-    let mut o = object(&stopped_row, live.as_ref(), show_grants);
+    let mut o = object(&app.cfg, &stopped_row, live.as_ref(), show_grants);
     o["usage"] = usage;
     Ok(Json(o).into_response())
 }

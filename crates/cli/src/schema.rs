@@ -202,6 +202,22 @@ const TABLE: &[(&str, Io)] = &[
         },
     ),
     (
+        "open",
+        Io {
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is the whole network: every grant's profiles joined by `+`, then its own host names, each after a `+`)",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
+        "close",
+        Io {
+            human: "one line: `BOX status, profile P, grants G, session ends in T` (P is the whole network: every grant's profiles joined by `+`, then its own host names, each after a `+`)",
+            json: "the sandbox's JSON as the broker answered it",
+            ends: ORDINARY,
+        },
+    ),
+    (
         "renew",
         Io { human: "one line: `BOX keys renewed: UPSTREAMS`", json: "nothing (a 204 has no body)", ends: ORDINARY },
     ),

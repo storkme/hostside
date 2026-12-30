@@ -1104,6 +1104,54 @@ pub enum Commands {
     },
 
     #[command(
+        about = "Give the sandbox a named network grant, or replace it",
+        long_about = "Gives the sandbox a network grant named NAME: the profiles and hosts it \
+                      names stay open until it ends, beside any other grant. A host is open \
+                      while any grant covers it, so a grant that ends closes only what no \
+                      other grant covers. Its end is always stated: `--for DURATION`, or \
+                      `--until` with a time (as `hostside show` prints one) or `withdrawn`. \
+                      Giving a name again replaces that grant: this is also how one is \
+                      extended. A client on widen own-profiles gives its own \
+                      profiles alone, one on tighten-only nothing.\n\
+                      \n\
+                      hostside open dev-1 lookup --allow x.example.com --for 15m\n\
+                      hostside open dev-1 model --profile vendor-anthropic --until withdrawn",
+        after_long_help = "Exit status: 0; 1 the broker refused, or could not be reached; 2 a \
+                          usage error."
+    )]
+    Open {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(value_name = "NAME", help = "the grant's name: a-z, 0-9 and -")]
+        grant: String,
+        #[arg(long = "profile", value_name = "PROFILE", help = "a network profile of yours; repeat it for several")]
+        profiles: Vec<String>,
+        #[arg(long = "allow", value_name = "HOST", help = "a host of your own; repeat it for several")]
+        allow: Vec<String>,
+        #[arg(long = "for", value_name = "DURATION", value_parser = duration_ms, required_unless_present = "until", conflicts_with = "until", help = "how long it stays, as 15m, 1h30m or 2d")]
+        for_ms: Option<u64>,
+        #[arg(long, value_name = "TIME", help = "when it ends: a time, as 2026-12-30T12:15:00Z, or withdrawn")]
+        until: Option<String>,
+    },
+
+    #[command(
+        about = "Withdraw a named network grant",
+        long_about = "Withdraws the sandbox's network grant named NAME. Hosts another grant \
+                      covers stay open. `default` is the grant the sandbox's profile gives: \
+                      closing it is what the host's time limit does.\n\
+                      \n\
+                      hostside close dev-1 lookup",
+        after_long_help = "Exit status: 0; 1 the broker refused (no such grant among them), or \
+                          could not be reached; 2 a usage error."
+    )]
+    Close {
+        #[arg(value_name = "BOX", help = "the sandbox")]
+        name: String,
+        #[arg(value_name = "NAME", help = "the grant's name")]
+        grant: String,
+    },
+
+    #[command(
         visible_alias = "start",
         about = "Boot a stopped kept sandbox again",
         long_about = "Boots a stopped kept sandbox on its workspace again. `--disk` grows \
@@ -2194,6 +2242,9 @@ pub enum Cmd {
     CapabilitiesImport { file: std::path::PathBuf, trust: Option<String> },
     CapabilitiesReview { file: std::path::PathBuf },
     Extend { name: String, ms: Option<u64> },
+    /// `open BOX NAME`: a named network grant given (proposal 0019). `until` is `--until` as typed.
+    Open { name: String, grant: String, profiles: Vec<String>, allow: Vec<String>, for_ms: Option<u64>, until: Option<String> },
+    Close { name: String, grant: String },
     Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, for_ms: Option<u64>, own: OwnArgs },
     Protect { name: String },
     Unprotect { name: String },
@@ -2599,6 +2650,8 @@ impl Commands {
             Commands::Renew { name, .. } => vec![box_of(&["renew"], name)],
             Commands::Capabilities { .. } => Vec::new(),
             Commands::Extend { name, .. } => vec![box_of(&["extend"], name)],
+            Commands::Open { name, .. } => vec![box_of(&["open"], name)],
+            Commands::Close { name, .. } => vec![box_of(&["close"], name)],
             Commands::Resume { name, .. } => vec![box_of(&["resume"], name)],
             Commands::Protect { name } => vec![box_of(&["protect"], name)],
             Commands::Unprotect { name } => vec![box_of(&["unprotect"], name)],
@@ -2674,6 +2727,8 @@ impl Commands {
             Commands::Capabilities { cmd: Some(CapabilitiesCommands::Import { file, trust }) } => Cmd::CapabilitiesImport { file, trust },
             Commands::Capabilities { cmd: Some(CapabilitiesCommands::Review { file }) } => Cmd::CapabilitiesReview { file },
             Commands::Extend { name, ms } => Cmd::Extend { name, ms },
+            Commands::Open { name, grant, profiles, allow, for_ms, until } => Cmd::Open { name, grant, profiles, allow, for_ms, until },
+            Commands::Close { name, grant } => Cmd::Close { name, grant },
             Commands::Resume { name, disk_mib, timeout_ms, wait_ms, grants, own } => {
                 let for_ms = grants.for_ms;
                 Cmd::Resume { name, disk_mib, timeout_ms, wait_ms, grants: grants.select(), for_ms, own }
@@ -2785,7 +2840,7 @@ const NOTICES_COMMANDS: &[&str] = &["ack"];
 const ALIASES: &[&str] = &["start", "env"];
 
 const COMMANDS: &[&str] = &[
-    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "renew", "extend", "resume", "protect", "unprotect", "drain", "stop",
+    "ls", "show", "status", "new", "up", "run", "cmds", "logs", "console", "network", "kill", "notices", "cp", "profile", "grants", "open", "close", "renew", "extend", "resume", "protect", "unprotect", "drain", "stop",
     "export", "import", "rm", "environment", "git", "forward", "shell", "schema", "completions", "help", "capabilities",
 ];
 

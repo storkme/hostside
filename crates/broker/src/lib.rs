@@ -19,6 +19,7 @@ pub mod drain;
 mod grant_time;
 pub mod error;
 pub mod narrow;
+pub mod net_grants;
 pub mod sandbox_limits;
 mod metrics;
 pub mod profiles;
@@ -1224,8 +1225,8 @@ impl App {
     /// does; so does a list that now counts as deny-all (a profile since removed
     /// from config, one that now stands alone): its running proxy keeps the
     /// names it was given until a call hands it others.
-    pub(crate) fn off_deny_all(&self, client: &str, stored: &str, allow: Option<&str>) -> bool {
-        profiles::now(&self.cfg, client, stored, allow).off_deny_all()
+    pub(crate) fn off_deny_all(&self, row: &Row) -> bool {
+        crate::net_grants::now(&self.cfg, row).off_deny_all()
     }
 
     pub(crate) fn client_has_caps(&self, client: &str) -> bool {

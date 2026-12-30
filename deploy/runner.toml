@@ -72,6 +72,10 @@ state_reserve_bytes = 10737418240   # a create is refused while the state filesy
 # extends included. The broker clamps to that and refuses an extend past it itself, so the
 # runner's `too_long` (which the broker answers as a 400) comes only where the two files
 # disagree. 8 days here, well past it.
+# "none" instead: no maximum, and a session may have no deadline at all, which a client the
+# broker allows (config.toml, [clients.<name>] timeout_max_ms = "none", a trusted one alone) may
+# ask for. Without it such a session is refused here (`too_long`, naming this number). A reload
+# may change it: a session already running keeps the deadline it has, or its having none.
 max_lifetime_secs = 691200
 halt_grace_secs = 10
 halt_ack_secs = 2

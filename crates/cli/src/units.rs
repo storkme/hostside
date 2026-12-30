@@ -4,6 +4,35 @@
 const KIB: u64 = 1024;
 pub const MIB: u64 = 1024 * 1024;
 
+/// The word for a session with no end: a running sandbox's `expires_at` and its `timeout_ms`,
+/// and what `--timeout` takes for one.
+pub const NO_END: &str = "none";
+
+/// A session's `--timeout`: a duration, or `none` for a session with no end (which the broker
+/// allows only to a client whose `timeout_max_ms = "none"`). In a body, a number or `"none"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionTimeout {
+    Ms(u64),
+    NoEnd,
+}
+
+impl From<SessionTimeout> for serde_json::Value {
+    fn from(t: SessionTimeout) -> serde_json::Value {
+        match t {
+            SessionTimeout::Ms(ms) => ms.into(),
+            SessionTimeout::NoEnd => NO_END.into(),
+        }
+    }
+}
+
+/// A session's `--timeout`: `none`, or a duration as [`parse_duration_ms`] reads it.
+pub fn parse_session_timeout(s: &str) -> Result<SessionTimeout, String> {
+    if s.trim() == NO_END {
+        return Ok(SessionTimeout::NoEnd);
+    }
+    parse_duration_ms(s).map(SessionTimeout::Ms).map_err(|e| format!("{e}, or none for no end"))
+}
+
 /// A duration in milliseconds: `90` (seconds), `500ms`, `30s`, `5m`, `1h30m`,
 /// `2d`, `1.5h`. Units are ms, s, m, h, d; a bare number is seconds. Zero is
 /// refused: every duration the API takes is positive.

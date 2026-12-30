@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use hostside_runner::cap::{OwnPart, Principal};
 use hostside_runner::config::{Config, Limits};
 use hostside_runner::launcher::{BootError, BootRequest, Booted, BoxFut, FakeLauncher, Launcher};
-use hostside_runner::meta::{now_ms, State};
+use hostside_runner::meta::{now_ms, Deadline, State};
 use hostside_runner::proxy::Policy;
 use hostside_runner::runtime::{CreateReq, DiskSpec, Runtime, StartReq};
 
@@ -264,7 +264,7 @@ fn create(id: &str, caps: bool) -> CreateReq {
         mem_mib: 512,
         disk: DiskSpec::New(64),
         policy: Policy::default(),
-        deadline_ms: now_ms() + 60_000,
+        deadline_ms: Deadline::At(now_ms() + 60_000),
         daemon_entrypoint: None,
         bundle: None,
         cap_enabled: caps,
@@ -708,7 +708,7 @@ async fn every_end_syncs_the_disk_before_the_record_says_stopped() {
     assert_eq!(ended().await, is("killed"));
     b.launcher.fake.set(|f| f.ignore_halt = false);
 
-    b.rt.start("sy-g", StartReq { deadline_ms: now_ms() + 700, ..start(false) }).await.unwrap();
+    b.rt.start("sy-g", StartReq { deadline_ms: Deadline::At(now_ms() + 700), ..start(false) }).await.unwrap();
     assert_eq!(ended().await, is("deadline"));
 
     b.launcher.fake.set(|f| f.exit_after = Some(Duration::from_millis(20)));
@@ -851,7 +851,7 @@ async fn a_boot_is_given_every_field_of_its_request() {
         mem_mib: 300,
         disk: DiskSpec::New(64),
         policy: Policy { names: vec!["one.example.com".into()], any_name: false },
-        deadline_ms: deadline,
+        deadline_ms: Deadline::At(deadline),
         daemon_entrypoint: Some("/opt/one".into()),
         bundle: Some("b".into()),
         cap_enabled: true,
@@ -877,7 +877,7 @@ async fn a_boot_is_given_every_field_of_its_request() {
         let m = g.meta();
         assert_eq!((m.vcpus, m.mem_mib, m.session, m.audit_connections, m.slot), (vcpus, mem, Some(n as u64), audit, Some(0)));
         // The wall clock can step (HS-81): a wide bound for both.
-        assert!((m.deadline_ms.unwrap() - deadline).abs() < 10_000, "{m:?}");
+        assert!(matches!(m.deadline_ms, Some(Deadline::At(d)) if (d - deadline).abs() < 10_000), "{m:?}");
         assert!((m.session_start_ms - from).abs() < 10_000, "{m:?}");
     };
     check(1, "1", 2, 300, serde_json::json!({ "git.push": { "a": 1 } }), "one", &["own.a", "own.b"], true, t0, deadline);
@@ -890,7 +890,7 @@ async fn a_boot_is_given_every_field_of_its_request() {
             vcpus: 1,
             mem_mib: 400,
             policy: Policy { names: vec!["two.example.com".into()], any_name: true },
-            deadline_ms: later,
+            deadline_ms: Deadline::At(later),
             daemon_entrypoint: Some("/opt/two".into()),
             bundle: None,
             cap_enabled: true,

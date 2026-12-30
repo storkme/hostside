@@ -148,7 +148,9 @@ pub struct Guest {
     pub disk_size_bytes: i64,
     pub disk_used_bytes: i64,
     pub started_ms: Option<i64>,
-    pub deadline_ms: Option<i64>,
+    /// The running session's deadline: a number, or `"none"` for one with no end. Null (and
+    /// anything else an older runner sends) is none known, never no end.
+    pub deadline_ms: Option<Deadline>,
     pub boot_ms: Option<i64>,
     /// `rw`, `ro` or `none`.
     pub work: Option<String>,
@@ -172,7 +174,61 @@ pub struct Guest {
     pub stop_failed: bool,
 }
 
+/// A session's deadline on the runner's wire: milliseconds since the Unix epoch, or `"none"`,
+/// which a runner whose `max_lifetime_secs` is a number refuses (`too_long`) and a runner from
+/// before it refuses as a body it cannot read (`bad_request`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deadline {
+    At(i64),
+    NoEnd,
+}
+
+impl Deadline {
+    /// The time, for a deadline that has one.
+    pub fn at(self) -> Option<i64> {
+        match self {
+            Deadline::At(ms) => Some(ms),
+            Deadline::NoEnd => None,
+        }
+    }
+}
+
+impl serde::Serialize for Deadline {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Deadline::At(ms) => s.serialize_i64(*ms),
+            Deadline::NoEnd => s.serialize_str(crate::rules::NO_END),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Deadline {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            At(i64),
+            Word(String),
+        }
+        match Wire::deserialize(d) {
+            Ok(Wire::At(ms)) => Ok(Deadline::At(ms)),
+            Ok(Wire::Word(w)) if w == crate::rules::NO_END => Ok(Deadline::NoEnd),
+            _ => Err(serde::de::Error::custom("a deadline is milliseconds since the Unix epoch, or \"none\"")),
+        }
+    }
+}
+
 impl Guest {
+    /// The deadline's time, when it has one.
+    pub fn deadline_at(&self) -> Option<i64> {
+        self.deadline_ms.and_then(Deadline::at)
+    }
+
+    /// The runner said the session has no end (`"deadline_ms": "none"`).
+    pub fn no_end(&self) -> bool {
+        self.deadline_ms == Some(Deadline::NoEnd)
+    }
+
     pub fn running(&self) -> bool {
         matches!(self.state.as_str(), "running" | "stopping")
     }
@@ -691,7 +747,7 @@ impl Runner {
         disk: Value,
         names: &[String],
         any_name: bool,
-        deadline_ms: i64,
+        deadline_ms: Deadline,
         opts: GuestOpts<'_>,
     ) -> Result<Guest, RunnerError> {
         let mut body = json!({
@@ -711,7 +767,7 @@ impl Runner {
         mem_mib: i64,
         names: &[String],
         any_name: bool,
-        deadline_ms: i64,
+        deadline_ms: Deadline,
         opts: GuestOpts<'_>,
     ) -> Result<Guest, RunnerError> {
         let mut body = json!({"vcpus": vcpus, "mem_mib": mem_mib, "names": names, "any_name": any_name, "deadline_ms": deadline_ms});
@@ -1258,6 +1314,25 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
             BrokerError::upstream(format!("the runner did not answer {what}"))
         }
     }
+}
+
+/// A `too_long` of a create or a resume that asked for no end: the host's `max_lifetime_secs`
+/// is a number, not `"none"`. Its own sentence, with the host's most where the runner said it;
+/// None for any other answer, which is mapped as ever.
+pub fn no_end_refused(e: &RunnerError) -> Option<BrokerError> {
+    let RunnerError::Refused { code, over, .. } = e else { return None };
+    if code != "too_long" {
+        return None;
+    }
+    let most = match over.as_deref() {
+        Some(OverLimit { limit: HostLimit::MaxLifetimeSecs, max, .. }) if max % 60 == 0 => format!(" is {} min", max / 60),
+        Some(OverLimit { limit: HostLimit::MaxLifetimeSecs, max, .. }) => format!(" is {max} s"),
+        _ => String::new(),
+    };
+    warn!(code = "too_long", "the runner refused a session with no end: its max_lifetime_secs is not \"none\"");
+    Some(BrokerError::bad(format!(
+        "this host allows no session without an end (the runner's max_lifetime_secs{most}, not \"none\"); ask a --timeout in ms"
+    )))
 }
 
 /// The client's sentence for a `too_big`: the host's maximum, when the runner named one.

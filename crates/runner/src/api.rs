@@ -24,6 +24,7 @@ use tracing::Instrument;
 use crate::cap::{OwnPart, Principal};
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::meta::Deadline;
 use crate::runtime::DiskSpec;
 use crate::proxy::Policy;
 use crate::runtime::{CreateReq, Runtime, StartReq};
@@ -44,7 +45,9 @@ pub struct CreateBody {
     pub names: Vec<String>,
     #[serde(default)]
     pub any_name: bool,
-    pub deadline_ms: i64,
+    /// Required: milliseconds since the Unix epoch, or `"none"` for a session with no end
+    /// ([`Deadline`]), which a host whose `max_lifetime_secs` is a number refuses (`too_long`).
+    pub deadline_ms: Deadline,
     #[serde(default)]
     pub daemon_entrypoint: Option<String>,
     #[serde(default)]
@@ -104,7 +107,9 @@ pub struct StartBody {
     pub names: Vec<String>,
     #[serde(default)]
     pub any_name: bool,
-    pub deadline_ms: i64,
+    /// Required: milliseconds since the Unix epoch, or `"none"` for a session with no end
+    /// ([`Deadline`]), which a host whose `max_lifetime_secs` is a number refuses (`too_long`).
+    pub deadline_ms: Deadline,
     #[serde(default)]
     pub daemon_entrypoint: Option<String>,
     #[serde(default)]

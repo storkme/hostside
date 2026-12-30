@@ -126,6 +126,12 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
             Err(e) => {
                 keeps_capacity(&mut slot, call, &e);
                 settle_refused_start(app, &row, &e);
+                // A session with no end on a runner whose max_lifetime_secs is a number.
+                if session.or(row.length()) == Some(rules::Length::NoEnd) {
+                    if let Some(words) = runner::no_end_refused(&e) {
+                        return Err(words);
+                    }
+                }
                 return Err(resume_refused(app, meta, &row, runner, &vm_id, e, "a start", own_part).await);
             }
         }
@@ -216,7 +222,7 @@ pub(super) async fn settle_stopped(app: &App, row: &Row, what: &str) -> Result<(
 
 /// What a resume's body gives: its session's length, its grants' ends, and the sandbox's label.
 struct Asked {
-    session: Option<i64>,
+    session: Option<rules::Length>,
     grants: BTreeMap<String, i64>,
     task: Option<String>,
 }
@@ -252,13 +258,21 @@ fn judge_body(call: &Call, row: &Row, m: &Map<String, Value>) -> Result<Asked, B
     // client has no cap (the runner's `too_long` judges the rest at the boot). It becomes the
     // stored number once the boot has succeeded. A running guest boots nothing, so it has no
     // session to give a length to: refused, as its `disk_mib` is.
-    let session = rules::opt_time(m, "timeout_ms", call.a.timeout_max_ms())?.map(|t| t as i64);
+    let session = rules::opt_length(call.a, m)?;
     if session.is_some() && row.status == "running" {
         return Err(BrokerError::new(
             StatusCode::CONFLICT,
             "broker_not_running",
             format!("{}: a session's length is given when a resume boots it, so a timeout_ms goes with a resume of a stopped sandbox", row.name),
         ));
+    }
+    // A stored "none" is judged again against the config in force: a client that may no longer
+    // ask for no end is refused, never given some other length.
+    if session.is_none() && row.status != "running" && row.length() == Some(rules::Length::NoEnd) && !call.a.no_end() {
+        return Err(BrokerError::bad(format!(
+            "{}'s stored session length is \"none\" (no end), which needs timeout_max_ms = \"none\" for this client, and it no longer has it; resume it with a timeout_ms",
+            row.name
+        )));
     }
     Ok(Asked { session, grants: grant_end_times(m, now_ms())?, task })
 }
@@ -546,13 +560,18 @@ async fn set_again(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner:
 
 /// The runner boots the stopped guest: `next`, for as long as `length` or the row says.
 #[allow(clippy::too_many_arguments)]
-async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, network: &Network, grants: &Grants, next: &Session, length: Option<i64>) -> Result<runner::Guest, RunnerError> {
+async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, network: &Network, grants: &Grants, next: &Session, length: Option<rules::Length>) -> Result<runner::Guest, RunnerError> {
     let Call { ctx, a, own_part, .. } = *call;
     // A new lifetime: now plus the row's timeout, capped at timeout_max_ms from now (a trusted
     // client with none: not capped; the runner's `too_long` judges it).
     let cap = a.timeout_max_ms().unwrap_or(rules::TIME_CEILING_MS);
-    let timeout_ms = length.or(row.timeout_ms).unwrap_or(0).max(1).min(cap as i64);
-    let deadline_ms = next.started_ms.unwrap_or_else(now_ms) + timeout_ms;
+    // A stored "none" was judged against the config in force (`judge_body`).
+    let start_ms = next.started_ms.unwrap_or_else(now_ms);
+    let deadline_ms = match length.or(row.length()) {
+        Some(rules::Length::NoEnd) => runner::Deadline::NoEnd,
+        Some(rules::Length::Ms(ms)) => runner::Deadline::At(start_ms + i64::try_from(ms).unwrap_or(i64::MAX).max(1).min(cap as i64)),
+        None => runner::Deadline::At(start_ms + 1),
+    };
     // A resume that boots takes the client's own; the runner client writes the body
     // once and measures it against the runner's limit before it is sent
     // ([`runner::Runner::boot`]).
@@ -614,7 +633,7 @@ fn settle_refused_start(app: &App, row: &Row, e: &RunnerError) {
 /// client's names together, so no request reads a running row whose `own` or grants are another
 /// session's. The place in `Db::resuming` goes under the same guard, once it is committed.
 #[allow(clippy::too_many_arguments)]
-fn write_resumed(app: &App, row: &Row, grants: &Grants, next: &Session, network: &Network, guest: &runner::Guest, length: Option<i64>, task: Option<&str>) -> rusqlite::Result<()> {
+fn write_resumed(app: &App, row: &Row, grants: &Grants, next: &Session, network: &Network, guest: &runner::Guest, length: Option<rules::Length>, task: Option<&str>) -> rusqlite::Result<()> {
     let booted = next.sid.is_some();
     // A resume of a session already running keeps its network clock, so
     // resuming can't hold a network open past the sweep's limit. It keeps the
@@ -634,10 +653,11 @@ fn write_resumed(app: &App, row: &Row, grants: &Grants, next: &Session, network:
         net_since: since,
         net_warned: warned,
         started_ms: next.started_ms.or(guest.started_ms),
-        expires_ms: guest.deadline_ms,
+        expires_ms: guest.deadline_at(),
+        expires_none: guest.no_end(),
         work: guest.work.as_deref(),
         audit_asked: next.audit_asked,
-        timeout_ms: length,
+        timeout: length,
         task,
     })?;
     db.set_grants_scoped(row.id, &grants.granted, &grants.scopes, &grants.limits, &grants.until)?;

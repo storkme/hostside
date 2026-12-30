@@ -688,6 +688,26 @@ fn the_runners_lifetime_covers_the_longest_timeout() {
 }
 
 #[test]
+fn a_client_with_no_end_has_a_runner_with_none() {
+    // 8. timeout_max_ms = "none" (a trusted client's) needs the runner's max_lifetime_secs = "none".
+    let no_end = changed(BROKER, CLIENT, &format!("{CLIENT}\ntrusted = true\ntimeout_max_ms = \"none\""));
+    let got = findings(&no_end, RUNNER, GATEWAY);
+    assert_eq!(
+        got,
+        [format!(
+            "{}\"none\" lets coder ask for a session with no end, and the runner's limits.max_lifetime_secs is 86400 s, not \"none\": \
+             every such create or resume fails, as the runner refuses it (too_long) and the broker answers broker_bad_request",
+            at("clients.coder.timeout_max_ms")
+        )]
+    );
+    let open = changed(RUNNER, CAPS_ON, &format!("{CAPS_ON}[limits]\nmax_lifetime_secs = \"none\"\n"));
+    assert!(findings(&no_end, &open, GATEWAY).is_empty(), "the runner allows it");
+    // With "none" at the runner, no client's length is over it.
+    let long = changed(BROKER, CLIENT, &format!("{CLIENT}\ntimeout_max_ms = 99999999999"));
+    assert!(findings(&long, &open, GATEWAY).is_empty());
+}
+
+#[test]
 fn a_broker_that_serves_a_deleted_console_has_a_runner_that_keeps_one() {
     // 9. The defaults agree (a day, 256 MiB); a runner that keeps none does not.
     let none = changed(RUNNER, CAPS_ON, &format!("{CAPS_ON}[limits]\nconsoles_kept_max_bytes = 0\n"));

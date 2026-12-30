@@ -18,7 +18,7 @@ use crate::error::{ApiError, Conflict, Limit};
 use crate::id::{name_fault, valid_id};
 use crate::jail::Jail;
 use crate::launcher::{BootError, BootRequest, Final, Launcher};
-use crate::meta::{now_ms, GuestView, LastEnd, Meta, State, Usage, REASON_CRASH, REASON_DEADLINE, REASON_HALT, REASON_KILLED, REASON_OUT_OF_MEMORY, REASON_RESTART};
+use crate::meta::{now_ms, Deadline, GuestView, LastEnd, Meta, State, Usage, REASON_CRASH, REASON_DEADLINE, REASON_HALT, REASON_KILLED, REASON_OUT_OF_MEMORY, REASON_RESTART};
 use crate::proxy::Policy;
 use crate::records;
 
@@ -93,7 +93,7 @@ pub struct CreateReq {
     pub mem_mib: u32,
     pub disk: DiskSpec,
     pub policy: Policy,
-    pub deadline_ms: i64,
+    pub deadline_ms: Deadline,
     pub daemon_entrypoint: Option<String>,
     pub bundle: Option<String>,
     pub cap_enabled: bool,
@@ -116,7 +116,7 @@ pub struct CreateReq {
 
 impl CreateReq {
     /// The id, the disk, the deadline, and the rest: what a start of the guest would ask.
-    fn into_start(self) -> (String, DiskSpec, i64, StartReq) {
+    fn into_start(self) -> (String, DiskSpec, Deadline, StartReq) {
         let start = StartReq {
             vcpus: self.vcpus,
             mem_mib: self.mem_mib,
@@ -142,7 +142,7 @@ pub struct StartReq {
     pub vcpus: u32,
     pub mem_mib: u32,
     pub policy: Policy,
-    pub deadline_ms: i64,
+    pub deadline_ms: Deadline,
     pub daemon_entrypoint: Option<String>,
     pub bundle: Option<String>,
     pub cap_enabled: bool,
@@ -167,8 +167,8 @@ struct BootSpec {
     vcpus: u32,
     mem_mib: u32,
     policy: Policy,
-    /// The request's deadline on the monotonic clock.
-    deadline: Instant,
+    /// The request's deadline on the monotonic clock; None for a session with no end.
+    deadline: Option<Instant>,
     daemon_entrypoint: Option<String>,
     /// The file of the bundle the request names.
     bundle: Option<PathBuf>,
@@ -364,8 +364,9 @@ pub struct Live {
     pub slot: Slot,
     /// The run's start on the monotonic clock.
     pub started: Instant,
-    /// The deadline on the monotonic clock; moved by `POST …/deadline`.
-    pub deadline: watch::Sender<Instant>,
+    /// The deadline on the monotonic clock; moved by `POST …/deadline`. None for a session
+    /// with no end: no timer is armed, and it never moves.
+    pub deadline: watch::Sender<Option<Instant>>,
     /// Set once the guest has ended, so its task stops.
     pub done: watch::Sender<bool>,
     pub cap_enabled: bool,
@@ -865,12 +866,19 @@ impl Runtime {
     // ---------------------------------------------------------------- create, start
 
     /// A deadline on the wire becomes a time on the monotonic clock; one in the past is refused.
-    fn deadline_at(deadline_ms: i64) -> Result<Instant, ApiError> {
+    /// No end is none. One further than the monotonic clock can count (only where there is no
+    /// `max_lifetime_secs`, and only on a clock that ends: a Mac's is some 584 years from its
+    /// boot) is refused, never wrapped or taken as no end.
+    fn deadline_at(deadline: Deadline) -> Result<Option<Instant>, ApiError> {
+        let Deadline::At(deadline_ms) = deadline else { return Ok(None) };
         let now = now_ms();
         if deadline_ms <= now {
             return Err(ApiError::deadline_in_the_past());
         }
-        Ok(Instant::now() + Duration::from_millis((deadline_ms - now) as u64))
+        match Instant::now().checked_add(Duration::from_millis(deadline_ms.abs_diff(now))) {
+            Some(at) => Ok(Some(at)),
+            None => Err(ApiError::bad_request("the deadline is further than this host's clock can count: ask a nearer one, or none")),
+        }
     }
 
     /// `max_lifetime_secs` is a backstop on one session: from its start to its deadline, every
@@ -878,7 +886,7 @@ impl Runtime {
     /// one's (`session_start_ms`), and every start that succeeds sets it anew, so a kept guest
     /// is resumed however old its create is. Past it is `too_long`, a refusal of its own, which
     /// the broker answers as the client's to fix, with the limit.
-    fn check_lifetime(&self, deadline_ms: i64, session_start_ms: i64) -> Result<(), ApiError> {
+    fn check_lifetime(&self, deadline_ms: Deadline, session_start_ms: i64) -> Result<(), ApiError> {
         lifetime_within(&self.cfg().limits, deadline_ms, session_start_ms)
     }
 
@@ -1179,7 +1187,7 @@ impl Runtime {
             m.started_ms = Some(now_ms());
             m.boot_ms = Some(booted.boot_ms);
             m.work = booted.work.map(str::to_string);
-            m.deadline_ms = Some(deadline_ms_of(deadline));
+            m.deadline_ms = Some(deadline.map_or(Deadline::NoEnd, |at| Deadline::At(deadline_ms_of(at))));
             m.last_cpu_usec = None; // the session before's goes; none read yet of this one
             m.last_cpu_wait_usec = None;
             // The previous boot's image goes now: it is not this guest's, and the new one is
@@ -1193,9 +1201,10 @@ impl Runtime {
         // link's identity is the one hashed, else the link hashed (`image.rs`). It is found
         // after the deadline is armed and the record says `running`, so the wait for a hash
         // delays nothing of the guest's enforcement; and it is waited for no longer than the
-        // deadline (a hash that is not done by then leaves `image` null, and goes on for the
-        // next boot). A launcher that could not say what it linked, or a file that cannot be
-        // hashed, leaves it null: never a guess from the configured path.
+        // deadline, nor than `IMAGE_WAIT` (a hash that is not done by then leaves `image` null, and
+        // goes on for the next boot). A launcher that could not say what it
+        // linked, or a file that cannot be hashed, leaves it null: never a guess from the
+        // configured path.
         let image = match (&booted_image, &shared) {
             // The client's copy: its bytes were hashed as it was made, and found to be the
             // image's. The jail's link is that file when its identity is the copy's.
@@ -1209,10 +1218,10 @@ impl Runtime {
                 // which the stop needs to halt it.
                 let mut stopping = self.stopping.subscribe();
                 tokio::select! {
-                    hash = tokio::time::timeout_at(deadline, self.image.of_linked(linked)) => match hash {
-                        Ok(hash) => hash,
-                        Err(_) => {
-                            tracing::warn!(id = %guest.id, "the image's hash was not done by the guest's deadline: its image is null");
+                    hash = by(deadline, self.image.of_linked(linked)) => match hash {
+                        Some(hash) => hash,
+                        None => {
+                            tracing::warn!(id = %guest.id, "the image's hash was not done in time: its image is null");
                             None
                         }
                     },
@@ -1278,13 +1287,14 @@ impl Runtime {
     }
 
     /// The client's own copy of the image (`shared_image.rs`), checked against the image's hash
-    /// now; waited for until `deadline`. No room is `limit`, as for a disk.
-    async fn shared_copy(&self, key: &str, deadline: Instant, reserve: u64) -> Result<crate::shared_image::Copy, ApiError> {
+    /// now; waited for until `deadline`, and `IMAGE_WAIT` a step at most. No room is `limit`, as
+    /// for a disk.
+    async fn shared_copy(&self, key: &str, deadline: Option<Instant>, reserve: u64) -> Result<crate::shared_image::Copy, ApiError> {
         use crate::shared_image::CopyError;
-        let want = match tokio::time::timeout_at(deadline, self.image.current()).await {
-            Ok(Some(hash)) => hash,
-            Ok(None) => return Err(ApiError::internal("the image cannot be hashed: no copy of it can be checked")),
-            Err(_) => return Err(ApiError::deadline_passed("the deadline passed while the image was hashed for its copy")),
+        let want = match by(deadline, self.image.current()).await {
+            Some(Some(hash)) => hash,
+            Some(None) => return Err(ApiError::internal("the image cannot be hashed: no copy of it can be checked")),
+            None => return Err(ApiError::deadline_passed("the image was not hashed for its copy in time")),
         };
         match self.shared.ensure(key, &want, reserve, deadline).await {
             Ok(copy) => Ok(copy),
@@ -1292,7 +1302,7 @@ impl Runtime {
                 tracing::warn!(key, "{why}");
                 Err(ApiError::limit(why))
             }
-            Err(CopyError::Deadline) => Err(ApiError::deadline_passed("the deadline passed while the client's copy of the image was made")),
+            Err(CopyError::Deadline) => Err(ApiError::deadline_passed("the client's copy of the image was not made in time")),
             Err(CopyError::Failed(why)) => {
                 tracing::error!(key, error = %why, "the client's copy of the image was not made");
                 Err(ApiError::internal(format!("the client's copy of the image: {why}")))
@@ -1567,7 +1577,7 @@ impl Runtime {
             }
             guest.persist();
         }
-        if Instant::now() >= spec.deadline {
+        if spec.deadline.is_some_and(|d| Instant::now() >= d) {
             undo(self, Some(slot), true);
             return Err(ApiError::deadline_passed("the deadline passed while the disk was made"));
         }
@@ -1625,7 +1635,7 @@ impl Runtime {
         if guest.meta().sealed {
             return Err(ApiError::conflict(Conflict::Sealed, "the guest is sealed: it never starts again"));
         }
-        if Instant::now() >= spec.deadline {
+        if spec.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(ApiError::deadline_in_the_past());
         }
         // A session starts here, as at a create: its deadline is bounded from now, and the
@@ -1837,6 +1847,10 @@ impl Runtime {
         let synced = trigger == Trigger::Delete || self.sync_disk(guest).await;
         guest.settle(|m| {
             m.state = State::Stopped;
+            if m.deadline_ms == Some(Deadline::NoEnd) {
+                // As null: a runner from before can read a stopped guest's record.
+                m.deadline_ms = None;
+            }
             m.last_end = Some(last_end.clone());
             m.last_cpu_usec = cpu_usec;
             m.last_cpu_wait_usec = cpu_wait_usec;
@@ -1911,7 +1925,7 @@ impl Runtime {
             return true;
         }
         let still_live = guest.live().is_some_and(|l| Arc::ptr_eq(&l, live));
-        if trigger == Trigger::Deadline && still_live && *live.deadline.borrow() > Instant::now() {
+        if trigger == Trigger::Deadline && still_live && !matches!(*live.deadline.borrow(), Some(d) if d <= Instant::now()) {
             return false;
         }
         {
@@ -2159,7 +2173,7 @@ impl Runtime {
 
     pub async fn set_deadline(&self, id: &str, deadline_ms: i64) -> Result<GuestView, ApiError> {
         let guest = self.get(id)?;
-        let at = Self::deadline_at(deadline_ms)?;
+        let at = Self::deadline_at(Deadline::At(deadline_ms))?;
         let _turn = self.turn_of(&guest).await?;
         // Only a running guest's deadline moves. Every end (a stop, a delete, the deadline, a
         // crash) holds the turn, so the state cannot change under this call; any other state is
@@ -2167,8 +2181,12 @@ impl Runtime {
         if guest.state() != State::Running {
             return Err(ApiError::conflict(guest.state(), format!("the guest is {}", state_word(guest.state()))));
         }
-        self.check_lifetime(deadline_ms, guest.meta().session_start_ms)?;
-        guest.update(|m| m.deadline_ms = Some(deadline_ms));
+        // A session with no end has no deadline to move, and is not given one.
+        if guest.meta().deadline_ms == Some(Deadline::NoEnd) {
+            return Err(ApiError::bad_request("the session has no deadline: there is none to move"));
+        }
+        self.check_lifetime(Deadline::At(deadline_ms), guest.meta().session_start_ms)?;
+        guest.update(|m| m.deadline_ms = Some(Deadline::At(deadline_ms)));
         guest.persist();
         if let Some(live) = guest.live() {
             let _ = live.deadline.send(at);
@@ -2528,6 +2546,10 @@ impl Runtime {
                 meta.state = State::Stopped;
                 tracing::warn!(id, cpu_usec = cpu, was, "stopped: runner_restart");
             }
+            // A session with no end that the last runner did not end: null, as at an end.
+            if meta.deadline_ms == Some(Deadline::NoEnd) {
+                meta.deadline_ms = None;
+            }
             if !stuck.contains(id) {
                 meta.slot = None;
             }
@@ -2665,13 +2687,28 @@ fn reserve_left(limits: &crate::config::Limits, free: u64) -> Result<(), ApiErro
     Ok(())
 }
 
-/// `max_lifetime_secs` of `l`: a deadline at most that long after the session's start.
-fn lifetime_within(l: &crate::config::Limits, deadline_ms: i64, session_start_ms: i64) -> Result<(), ApiError> {
-    let max = l.max_lifetime_secs.saturating_mul(1000);
+/// `max_lifetime_secs` of `l`: a deadline at most that long after the session's start, and one
+/// at all. With `"none"`, any deadline, and none.
+fn lifetime_within(l: &crate::config::Limits, deadline: Deadline, session_start_ms: i64) -> Result<(), ApiError> {
+    let Some(max_secs) = l.max_lifetime_secs else { return Ok(()) };
+    let Deadline::At(deadline_ms) = deadline else { return Err(ApiError::no_deadline_too_long(max_secs)) };
+    // At most i64::MAX / 1000 seconds (the config's check), so the milliseconds fit.
+    let max = max_secs.saturating_mul(1000);
     if deadline_ms > session_start_ms.saturating_add(max as i64) {
-        return Err(ApiError::too_long(l.max_lifetime_secs));
+        return Err(ApiError::too_long(max_secs));
     }
     Ok(())
+}
+
+/// The longest a boot waits for a step over the image (its hash, a client's copy of it, another
+/// boot's copy), whatever its deadline: the boot holds the guest's turn, which a stop needs, and a
+/// slot. Reading a whole image from a busy disk takes a few minutes at most.
+const IMAGE_WAIT: Duration = Duration::from_secs(600);
+
+/// `work` over the image, given until `deadline` and [`IMAGE_WAIT`] at most: None if either came first.
+pub(crate) async fn by<F: std::future::Future>(deadline: Option<Instant>, work: F) -> Option<F::Output> {
+    let most = Instant::now() + IMAGE_WAIT;
+    tokio::time::timeout_at(deadline.map_or(most, |at| at.min(most)), work).await.ok()
 }
 
 fn state_word(s: State) -> &'static str {
@@ -2687,7 +2724,7 @@ fn state_word(s: State) -> &'static str {
 fn deadline_ms_of(at: Instant) -> i64 {
     let now = Instant::now();
     if at > now {
-        now_ms() + (at - now).as_millis() as i64
+        now_ms().saturating_add(i64::try_from((at - now).as_millis()).unwrap_or(i64::MAX))
     } else {
         now_ms()
     }
@@ -2695,14 +2732,15 @@ fn deadline_ms_of(at: Instant) -> i64 {
 
 /// One task per running guest: reads `cpu.stat` and `cpu.pressure` every 5 s, ends the guest at its deadline
 /// whatever the broker does (H-7), and ends it as a crash when the process goes on its own.
-async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut deadline_rx: watch::Receiver<Instant>, mut done_rx: watch::Receiver<bool>) {
+async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut deadline_rx: watch::Receiver<Option<Instant>>, mut done_rx: watch::Receiver<bool>) {
     let mut next_sample = Instant::now() + SAMPLE_EVERY;
     let hour = Duration::from_secs(3600);
     let mut exit_wait = Box::pin(live.handle.wait_exit(hour));
     loop {
         let deadline = *deadline_rx.borrow_and_update();
         let now = Instant::now();
-        let wake = deadline.min(next_sample).min(now + hour);
+        // No deadline arms no timer: the task wakes for its samples and the process alone.
+        let wake = deadline.map_or(next_sample, |d| d.min(next_sample)).min(now + hour);
         tokio::select! {
             _ = done_rx.changed() => {
                 if *done_rx.borrow() {
@@ -2712,7 +2750,7 @@ async fn guest_task(rt: Arc<Runtime>, guest: Arc<Guest>, live: Arc<Live>, mut de
             _ = deadline_rx.changed() => {}
             _ = tokio::time::sleep_until(wake) => {
                 let now = Instant::now();
-                if now >= deadline {
+                if deadline.is_some_and(|d| now >= d) {
                     tracing::info!(id = %guest.id, "the deadline came");
                     if rt.end_if_running(&guest, &live, Trigger::Deadline).await {
                         return;
@@ -2762,7 +2800,7 @@ mod tests {
         let fake = Arc::new(crate::launcher::FakeLauncher::new());
         let rt = Runtime::new(cfg, fake.clone());
         rt.reconcile();
-        let deadline_ms = now_ms() + 600_000;
+        let deadline_ms = Deadline::At(now_ms() + 600_000);
         rt.create(CreateReq {
             id: "disk".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64),
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
@@ -2795,7 +2833,7 @@ mod tests {
         let fake = Arc::new(crate::launcher::FakeLauncher::new());
         let rt = Runtime::new(cfg, fake.clone());
         rt.reconcile();
-        let deadline_ms = now_ms() + 600_000;
+        let deadline_ms = Deadline::At(now_ms() + 600_000);
         rt.create(CreateReq {
             id: "src".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64),
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
@@ -2860,7 +2898,7 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), limits));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
-        let deadline_ms = now_ms() + 600_000;
+        let deadline_ms = Deadline::At(now_ms() + 600_000);
         let create = |id: &str| CreateReq {
             id: id.into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64),
             policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None,
@@ -2938,7 +2976,7 @@ mod tests {
             mem_mib: 512,
             disk: DiskSpec::New(1),
             policy: Policy { names: vec![], any_name: false },
-            deadline_ms: now_ms() + 600_000,
+            deadline_ms: Deadline::At(now_ms() + 600_000),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
@@ -3017,7 +3055,7 @@ mod tests {
             mem_mib: 512,
             disk: DiskSpec::New(1),
             policy: Policy { names: vec![], any_name: false },
-            deadline_ms: now_ms() + 600_000,
+            deadline_ms: Deadline::At(now_ms() + 600_000),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
@@ -3081,7 +3119,7 @@ mod tests {
             mem_mib: 512,
             disk: DiskSpec::New(64),
             policy: Policy::default(),
-            deadline_ms: now_ms() + 600,
+            deadline_ms: Deadline::At(now_ms() + 3_000),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
@@ -3095,12 +3133,12 @@ mod tests {
         let guest = rt.get("g").unwrap();
         let held = guest.turn.lock().await;
         // The old deadline passes; the task waits for the turn.
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        tokio::time::sleep(Duration::from_millis(3_600)).await;
         assert_eq!(guest.state(), State::Running);
         // What `set_deadline` does with the turn in hand.
         let later = now_ms() + 60_000;
-        guest.update(|m| m.deadline_ms = Some(later));
-        let _ = guest.live().unwrap().deadline.send(Runtime::deadline_at(later).unwrap());
+        guest.update(|m| m.deadline_ms = Some(Deadline::At(later)));
+        let _ = guest.live().unwrap().deadline.send(Runtime::deadline_at(Deadline::At(later)).unwrap());
         drop(held);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(guest.state(), State::Running, "ended on a deadline that had moved");
@@ -3129,7 +3167,7 @@ mod tests {
             mem_mib: 512,
             disk: DiskSpec::New(64),
             policy: Policy::default(),
-            deadline_ms: now_ms() + 600,
+            deadline_ms: Deadline::At(now_ms() + 3_000),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
@@ -3142,11 +3180,11 @@ mod tests {
         rt.create(req).await.unwrap();
         let guest = rt.get("g").unwrap();
         let held = guest.turn.lock().await;
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        tokio::time::sleep(Duration::from_millis(3_600)).await;
         let later = now_ms() + 60_000;
-        guest.update(|m| m.deadline_ms = Some(later));
+        guest.update(|m| m.deadline_ms = Some(Deadline::At(later)));
         let live = guest.live().unwrap();
-        let _ = live.deadline.send(Runtime::deadline_at(later).unwrap());
+        let _ = live.deadline.send(Runtime::deadline_at(Deadline::At(later)).unwrap());
         // What `end` does first, and a stop cut off there leaves.
         *guest.ending.lock().unwrap() = Some((guest.live.lock().unwrap().take().unwrap(), None));
         guest.update(|m| m.state = State::Stopping);
@@ -3158,6 +3196,23 @@ mod tests {
         }
     }
 
+    /// A boot holds the guest's turn over its waits for the image: with no deadline, or one weeks
+    /// away, a hash that hangs is given up on, and a near deadline still comes first.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_the_image_ends_whatever_the_deadline() {
+        let hangs = std::future::pending::<()>;
+        for (deadline, waited) in [
+            (None, IMAGE_WAIT),
+            (Some(Duration::from_secs(30 * 86_400)), IMAGE_WAIT),
+            (Some(Duration::from_secs(5)), Duration::from_secs(5)),
+        ] {
+            let t0 = Instant::now();
+            assert!(by(deadline.map(|d| t0 + d), hangs()).await.is_none());
+            assert!((waited..waited + Duration::from_secs(1)).contains(&t0.elapsed()), "{deadline:?}: {:?}", t0.elapsed());
+        }
+        assert_eq!(by(None, async { 7 }).await, Some(7));
+    }
+
     /// HS-272: `open` asks for the session without the guest's turn, so it can look between two
     /// steps of a boot or of an end. Each moment is held here: the word is the true one, and a
     /// session that is there by the second look is used.
@@ -3167,7 +3222,7 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
-        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: now_ms() + 60_000, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None, guest_cache_keep_mib: None }).await.unwrap();
+        rt.create(CreateReq { id: "g".into(), vcpus: 1, mem_mib: 512, disk: DiskSpec::New(64), policy: Policy::default(), deadline_ms: Deadline::At(now_ms() + 60_000), daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None, guest_cache_keep_mib: None }).await.unwrap();
         let guest = rt.get("g").unwrap();
         let _held = guest.turn.lock().await;
         let said = |r: Result<Arc<Live>, ApiError>| r.err().map(|e| (e.reason.unwrap(), e.message));
@@ -3196,7 +3251,7 @@ mod tests {
         let launcher = Arc::new(crate::launcher::FakeLauncher::new());
         let rt = Runtime::new(cfg, launcher.clone());
         rt.reconcile();
-        let deadline_ms = now_ms() + 60_000;
+        let deadline_ms = Deadline::At(now_ms() + 60_000);
         let create = |id: &str, disk| CreateReq { id: id.into(), vcpus: 1, mem_mib: 512, disk, policy: Policy::default(), deadline_ms, daemon_entrypoint: None, bundle: None, cap_enabled: false, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: None, share_base_image: None, guest_cache_keep_mib: None };
         rt.create(create("src", DiskSpec::New(64))).await.unwrap();
         rt.stop("src").await.unwrap();
@@ -3218,7 +3273,7 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), Default::default()));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
-        let deadline_ms = now_ms() + 60_000;
+        let deadline_ms = Deadline::At(now_ms() + 60_000);
         let create = |id: &str, disk: DiskSpec| CreateReq {
             id: id.into(),
             vcpus: 1,
@@ -3259,7 +3314,7 @@ mod tests {
             ("start", { let rt = rt.clone(); let s = start.clone(); spawn(Box::pin(async move { rt.start("g", s).await.map(|_| ()) })) }),
             ("stop", { let rt = rt.clone(); spawn(Box::pin(async move { rt.stop("g").await.map(|_| ()) })) }),
             ("delete", { let rt = rt.clone(); spawn(Box::pin(async move { rt.delete("g").await })) }),
-            ("deadline", { let rt = rt.clone(); spawn(Box::pin(async move { rt.set_deadline("g", deadline_ms).await.map(|_| ()) })) }),
+            ("deadline", { let rt = rt.clone(); spawn(Box::pin(async move { rt.set_deadline("g", now_ms() + 60_000).await.map(|_| ()) })) }),
             ("disk", { let rt = rt.clone(); spawn(Box::pin(async move { rt.grow_disk("g", 128).await.map(|_| ()) })) }),
             ("names", { let rt = rt.clone(); spawn(Box::pin(async move { rt.set_names("g", Policy::default()).await.map(|_| ()) })) }),
             ("copy_of", { let rt = rt.clone(); let c = create("copy", DiskSpec::CopyOf("g".into())); spawn(Box::pin(async move { rt.create(c).await.map(|_| ()) })) }),
@@ -3318,7 +3373,7 @@ mod tests {
             mem_mib: 512,
             disk: DiskSpec::New(8),
             policy: Policy::default(),
-            deadline_ms: now_ms() + 60_000,
+            deadline_ms: Deadline::At(now_ms() + 60_000),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,
@@ -3357,7 +3412,7 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(dir.path().to_path_buf(), dir.path().join("api.sock"), limits));
         let rt = Runtime::new(cfg, Arc::new(crate::launcher::FakeLauncher::new()));
         rt.reconcile();
-        let deadline_ms = now_ms() + 60_000;
+        let deadline_ms = Deadline::At(now_ms() + 60_000);
         let create = |id: &str, disk: DiskSpec| CreateReq {
             id: id.into(),
             vcpus: 1,
@@ -3619,7 +3674,7 @@ mod tests {
         let text = format!("{req:?}");
         assert!(text.contains("OwnPart(..)"), "it says a part is there, and no more: {text}");
         assert!(!text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example") && !text.contains("search"), "{text}");
-        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: 0, daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part, share_base_image: None, guest_cache_keep_mib: None });
+        let text = format!("{:?}", StartReq { vcpus: 1, mem_mib: 512, policy: Policy::default(), deadline_ms: Deadline::At(0), daemon_entrypoint: None, bundle: None, cap_enabled: true, principal: None, grants: serde_json::Value::Null, own_grants: vec![], audit_connections: false, own: part, share_base_image: None, guest_cache_keep_mib: None });
         assert!(text.contains("OwnPart(..)") && !text.contains("OWN-DEBUG-KEY-7b1e") && !text.contains("own-debug.example"), "{text}");
         assert_eq!(format!("{:?}", OwnPart::of_body(Some(serde_json::json!({"keys": {"k": "OWN-DEBUG-KEY-7b1e"}}))).unwrap()), "Some(OwnPart(..))");
     }
@@ -3631,7 +3686,7 @@ mod tests {
             mem_mib: 512,
             disk: DiskSpec::New(64),
             policy: Policy::default(),
-            deadline_ms: 0,
+            deadline_ms: Deadline::At(0),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: true,
@@ -3660,7 +3715,7 @@ mod live_tests {
             disk: DiskSpec::New(1),
             policy: Policy::default(),
             guest_cache_keep_mib: None,
-            deadline_ms: now_ms() + 60_000,
+            deadline_ms: Deadline::At(now_ms() + 60_000),
             daemon_entrypoint: None,
             bundle: None,
             cap_enabled: false,

@@ -143,7 +143,7 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     disk_mib_max: 16384,
     disks_max_bytes: 107_374_182_400,
     state_reserve_bytes: 10_737_418_240,
-    max_lifetime_secs: 86_400,
+    max_lifetime_secs: Some(86_400),
     halt_grace_secs: 10,
     halt_ack_secs: 2,
     ready_timeout_secs: 30,
@@ -397,8 +397,9 @@ pub struct Limits {
     pub state_reserve_bytes: u64,
     /// No deadline further than this from a session's start (a create's or a start's): a
     /// backstop on one session, extends included. No smaller than the broker's largest
-    /// `timeout_max_ms`.
-    pub max_lifetime_secs: u64,
+    /// `timeout_max_ms`. `"none"` (None): no maximum, and a session may have no deadline at all.
+    #[serde(with = "none_or_secs")]
+    pub max_lifetime_secs: Option<u64>,
     pub halt_grace_secs: u64,
     pub halt_ack_secs: u64,
     pub ready_timeout_secs: u64,
@@ -407,6 +408,32 @@ pub struct Limits {
     /// The most the consoles of deleted guests hold together, in bytes (`kept.rs`): past it
     /// the oldest kept go first. 0 keeps none.
     pub consoles_kept_max_bytes: u64,
+}
+
+/// `max_lifetime_secs`: a number of seconds, or the word `"none"` for no maximum.
+mod none_or_secs {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(n) => s.serialize_u64(*n),
+            None => s.serialize_str("none"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Secs(u64),
+            Word(String),
+        }
+        match Wire::deserialize(d) {
+            Ok(Wire::Secs(n)) => Ok(Some(n)),
+            Ok(Wire::Word(w)) if w == "none" => Ok(None),
+            _ => Err(serde::de::Error::custom("a number of seconds, or \"none\" for no maximum")),
+        }
+    }
 }
 
 impl Default for Limits {
@@ -813,26 +840,27 @@ impl Config {
         if self.slots != new.slots {
             out.push(format!("slots: {} -> {}", self.slots, new.slots));
         }
-        let mut was = |key: &str, old: u64, new: u64| {
+        let mut was = |key: &str, old: String, new: String| {
             if old != new {
                 out.push(format!("limits.{key}: {old} -> {new}"));
             }
         };
-        was("vcpus_max", vcpus_max.into(), n.vcpus_max.into());
-        was("mem_mib_max", mem_mib_max.into(), n.mem_mib_max.into());
-        was("mem_budget_mib", mem_budget_mib.into(), n.mem_budget_mib.into());
-        was("vmm_overhead_mib", vmm_overhead_mib.into(), n.vmm_overhead_mib.into());
-        was("proxy_mem_mib", proxy_mem_mib.into(), n.proxy_mem_mib.into());
-        was("cap_front_mem_mib", cap_front_mem_mib.into(), n.cap_front_mem_mib.into());
-        was("disk_mib_max", disk_mib_max.into(), n.disk_mib_max.into());
-        was("disks_max_bytes", disks_max_bytes, n.disks_max_bytes);
-        was("state_reserve_bytes", state_reserve_bytes, n.state_reserve_bytes);
-        was("max_lifetime_secs", max_lifetime_secs, n.max_lifetime_secs);
-        was("halt_grace_secs", halt_grace_secs, n.halt_grace_secs);
-        was("halt_ack_secs", halt_ack_secs, n.halt_ack_secs);
-        was("ready_timeout_secs", ready_timeout_secs, n.ready_timeout_secs);
-        was("console_keep_bytes", console_keep_bytes as u64, n.console_keep_bytes as u64);
-        was("consoles_kept_max_bytes", consoles_kept_max_bytes, n.consoles_kept_max_bytes);
+        let word = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |n| n.to_string());
+        was("vcpus_max", vcpus_max.to_string(), n.vcpus_max.to_string());
+        was("mem_mib_max", mem_mib_max.to_string(), n.mem_mib_max.to_string());
+        was("mem_budget_mib", mem_budget_mib.to_string(), n.mem_budget_mib.to_string());
+        was("vmm_overhead_mib", vmm_overhead_mib.to_string(), n.vmm_overhead_mib.to_string());
+        was("proxy_mem_mib", proxy_mem_mib.to_string(), n.proxy_mem_mib.to_string());
+        was("cap_front_mem_mib", cap_front_mem_mib.to_string(), n.cap_front_mem_mib.to_string());
+        was("disk_mib_max", disk_mib_max.to_string(), n.disk_mib_max.to_string());
+        was("disks_max_bytes", disks_max_bytes.to_string(), n.disks_max_bytes.to_string());
+        was("state_reserve_bytes", state_reserve_bytes.to_string(), n.state_reserve_bytes.to_string());
+        was("max_lifetime_secs", word(max_lifetime_secs), word(n.max_lifetime_secs));
+        was("halt_grace_secs", halt_grace_secs.to_string(), n.halt_grace_secs.to_string());
+        was("halt_ack_secs", halt_ack_secs.to_string(), n.halt_ack_secs.to_string());
+        was("ready_timeout_secs", ready_timeout_secs.to_string(), n.ready_timeout_secs.to_string());
+        was("console_keep_bytes", console_keep_bytes.to_string(), n.console_keep_bytes.to_string());
+        was("consoles_kept_max_bytes", consoles_kept_max_bytes.to_string(), n.consoles_kept_max_bytes.to_string());
         out
     }
 
@@ -1043,7 +1071,7 @@ impl Config {
             problems.push("limits.state_reserve_bytes: not 0".into());
         }
         for (name, v) in [
-            ("max_lifetime_secs", lim.max_lifetime_secs),
+            ("max_lifetime_secs", lim.max_lifetime_secs.unwrap_or(1)),
             ("halt_grace_secs", lim.halt_grace_secs),
             ("halt_ack_secs", lim.halt_ack_secs),
             ("ready_timeout_secs", lim.ready_timeout_secs),
@@ -1052,7 +1080,7 @@ impl Config {
                 problems.push(format!("limits.{name}: not 0"));
             }
         }
-        if lim.max_lifetime_secs > MAX_LIFETIME_SECS {
+        if lim.max_lifetime_secs.is_some_and(|n| n > MAX_LIFETIME_SECS) {
             problems.push(format!("limits.max_lifetime_secs: at most {MAX_LIFETIME_SECS}"));
         }
         if lim.console_keep_bytes < 4096 {
@@ -1743,7 +1771,7 @@ slots = 8
 
         let seven_days = format!("{base}\n[limits]\nmax_lifetime_secs = 604800\n");
         let cfg: Config = toml::from_str(&seven_days).unwrap();
-        assert_eq!(cfg.limits.max_lifetime_secs, 604_800);
+        assert_eq!(cfg.limits.max_lifetime_secs, Some(604_800));
         let res = cfg.check();
         if os::is_root() {
             assert!(res.is_ok(), "{res:?}");
@@ -1759,6 +1787,22 @@ slots = 8
             problems.iter().any(|p| p.contains("max_lifetime_secs")),
             "{problems:?}"
         );
+        // "none": no maximum, and a session may have no deadline. The word alone: no other.
+        let none: Config = toml::from_str(&format!("{base}\n[limits]\nmax_lifetime_secs = \"none\"\n")).unwrap();
+        assert_eq!(none.limits.max_lifetime_secs, None);
+        if !os::is_root() {
+            assert!(!none.check().unwrap_err().iter().any(|p| p.contains("max_lifetime_secs")));
+        }
+        assert_eq!(serde_json::to_value(none.limits).unwrap()["max_lifetime_secs"], "none", "as the reload's record says it");
+        assert_eq!(serde_json::to_value(cfg.limits).unwrap()["max_lifetime_secs"], 604800);
+        for word in ["\"None\"", "\"never\"", "\"\"", "-1", "true"] {
+            let e = toml::from_str::<Config>(&format!("{base}\n[limits]\nmax_lifetime_secs = {word}\n")).unwrap_err().to_string();
+            assert!(e.contains("a number of seconds, or \"none\" for no maximum"), "{word}: {e}");
+        }
+        // A reload that takes it away, or gives it, says so in words.
+        assert_eq!(none.live_changes(&cfg), ["limits.max_lifetime_secs: none -> 604800"]);
+        assert_eq!(cfg.live_changes(&none), ["limits.max_lifetime_secs: 604800 -> none"]);
+        assert!(none.live_changes(&none).is_empty());
     }
 
     #[test]

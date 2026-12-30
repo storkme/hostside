@@ -388,10 +388,19 @@ fn sandbox_strings(sb_obj: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The session's end the extender goes by, from the sandbox's `expires_at`: None when there is
+/// nothing to extend, a session with no end (`"none"`) or an answer without a time.
+fn session_end_ms(expires_at: Option<&str>) -> Option<i64> {
+    match expires_at {
+        Some(units::NO_END) | None => None,
+        Some(t) => units::parse_time_ms(t),
+    }
+}
+
 /// Background session extender (proposal 0018, §3):
 /// whenever less than 5 minutes are left on the session, ask for 10 minutes; if refused, ask
 /// for 1 minute; if refused or nothing is gained, record the limit and let the job continue to
-/// the session's end.
+/// the session's end. A session with no end is skipped: there is nothing to extend.
 fn spawn_extender(
     client: Client,
     sandbox: String,
@@ -399,7 +408,7 @@ fn spawn_extender(
     limit_hit: Arc<Mutex<Option<String>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Some(mut expires_ms) = expires_at.as_deref().and_then(units::parse_time_ms) else {
+        let Some(mut expires_ms) = session_end_ms(expires_at.as_deref()) else {
             return;
         };
         let mut deadline =
@@ -1852,6 +1861,13 @@ mod tests {
     use crate::manifest::MAX_MANIFEST;
     use flate2::write::GzEncoder;
     use flate2::Compression;
+
+    #[test]
+    fn a_session_with_no_end_is_not_extended() {
+        assert_eq!(session_end_ms(Some("none")), None);
+        assert_eq!(session_end_ms(None), None);
+        assert_eq!(session_end_ms(Some("2026-12-24T00:19:02Z")), Some(1_798_071_542_000));
+    }
 
     fn make_tar_gz(name: &[u8], kind: u8, data: &[u8]) -> Vec<u8> {
         let mut h = [0u8; 512];

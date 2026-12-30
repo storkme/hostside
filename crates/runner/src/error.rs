@@ -142,7 +142,15 @@ impl ApiError {
     /// A deadline further than `max_lifetime_secs` after the session's start: the call asks for
     /// a longer session than the host gives one.
     pub fn too_long(max_lifetime_secs: u64) -> ApiError {
-        let mut e = Self::new(StatusCode::BAD_REQUEST, "too_long", format!("no deadline further than {max_lifetime_secs} s after the session's start"));
+        Self::too_long_in_words(max_lifetime_secs, format!("no deadline further than {max_lifetime_secs} s after the session's start"))
+    }
+    /// A session with no deadline (`"deadline_ms": "none"`) on a host whose `max_lifetime_secs`
+    /// is a number: `too_long` too, with the same limit.
+    pub fn no_deadline_too_long(max_lifetime_secs: u64) -> ApiError {
+        Self::too_long_in_words(max_lifetime_secs, format!("no session without a deadline: this host's max_lifetime_secs is {max_lifetime_secs} s, not \"none\""))
+    }
+    fn too_long_in_words(max_lifetime_secs: u64, message: String) -> ApiError {
+        let mut e = Self::new(StatusCode::BAD_REQUEST, "too_long", message);
         e.refused = Some(Refused::Over(OverLimit { limit: Limit::MaxLifetimeSecs, max: max_lifetime_secs, actual: None }));
         e
     }

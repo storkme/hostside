@@ -459,7 +459,8 @@ answer, the list, a show and `/v1/status`.
   before the client's `timeout_max_ms` is applied, so it is not this session's
   length: `expires_at` is when this session ends (an operator's lower
   `timeout_max_ms` or an `extend` makes them differ). It is `null` only for a
-  sandbox from before the broker kept it.
+  sandbox from before the broker kept it, and `"none"` for a session with no
+  end (*Trusted clients*, *A session with no end*).
 - `base` (HS-257) is the hash of the image its last boot ran on, as the runner's
   guest object names it (docs/runner.md, *The image*), kept when it stops. A
   resume that boots replaces it. It is `null` when the runner named none for
@@ -481,7 +482,9 @@ answer, the list, a show and `/v1/status`.
   command's `cwd`) is taken as `/work/sandbox` or `/work`, so a client that
   sends the old paths literally works unchanged.
 - `expires_at` is when the running session times out (null when it is not
-  running).
+  running, or not known). `"none"` when its runner said the running session has
+  no end (*Trusted clients*, *A session with no end*): never read from a
+  deadline that is missing, so an older runner's answer is never "no end".
 - `vcpus`, `mem_mib` and `disk_mib` (the workspace's size, MiB) are the
   effective values. `mem_mb` and `disk_mb` are the old names (2026-12-06),
   kept for now in every object and list with the same value. `disk_used_bytes` is what the workspace's sparse file
@@ -582,7 +585,9 @@ When the body leaves them out, `vcpus` is 1 (`rules::plan_create`), `mem_mib`
 and `disk_mib` are the client's `mem_mib_default` and `disk_mib_default`, and
 `timeout_ms` is its `timeout_default_ms`, or else the smaller of its
 `timeout_max_ms` and 5 minutes (`Config::timeout_default`); *Budgets and
-caps* has the defaults of each key. A create from an environment takes the
+caps* has the defaults of each key. `"timeout_ms": "none"` asks for a session
+with no end, which only a client with `timeout_max_ms = "none"` may (*Trusted
+clients*, *A session with no end*). A create from an environment takes the
 environment's values for what the body leaves out, before these
 (*A create from an environment*).
 
@@ -1227,7 +1232,7 @@ How the runner's and the agent's words map:
 | runner | an answer to a seal that is not a success, and no answer (an environment `PUT`'s step 3, *Environments*; a 200 goes on to the commit), and the settle of the sandbox's lost boot that comes just before it: a settle that cannot finish yet is refused as this `conflict` is, and a settle whose call to the runner failed is `broker_upstream` as this row maps it | a mapping of its own, and no other row applies: `conflict` (the guest runs, or is about to) is `broker_refused` — "the runner has NAME's guest running or about to run; stop it and send the PUT again" — with nothing sealed; `slot_kept` (a process survived its kill and holds the slot) is `broker_refused` saying nothing can be saved from the sandbox until the host's runner restarts; anything else, `not_found` and no answer included, is `broker_upstream` (`upstream_status` and `upstream_code` the runner's, null when it did not answer), with the row left as it is and never marked `gone` (a runner from before the seal answers `not_found` for the path whatever guest it holds), and the guest may be sealed |
 | runner | `limit` | `broker_quota`, `cap: "capacity"`; it means the guest could fit on an empty host, but does not fit now. Where the runner's answer carries `reason: "disks_full"` (HS-232), the host's total disk is what has no room — stopped sandboxes and environments count — and the message is `this host's disks are full (stopped sandboxes and environments count); delete a sandbox or an environment to make room`: only deleting a sandbox or an environment frees that, so the message does not say to wait. The other `limit` answers keep `the host has no room for {the call} now (the runner's limit); wait for a sandbox to end`. No number of the host's disks is in any of them |
 | runner | `too_big` (any call reaching the runner: create, copy, resume or disk growth) | `broker_bad_request`; the broker builds its own message naming the host maximum the request exceeds, from the refusal's `limit` and `max` (without them, an older runner's, or on a call that carries `own`, it names no maximum), and does not pass on the runner's message. An older runner still sends `limit` for these cases, which maps to `broker_quota`, `cap: "capacity"` |
-| runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; N is from the refusal's `max`; without it (an older runner's), or on a call that carries `own`, the message names no number |
+| runner | `too_long` (a deadline past the host's `max_lifetime_secs` after the session's start: a create's or a resume's, extends included) | `broker_bad_request`, "this host allows at most N min per session (the runner's max_lifetime_secs); ask a shorter --timeout or extend less"; at a create, a copy or a resume that asked for no end, "this host allows no session without an end (the runner's max_lifetime_secs is N min, not \"none\"); ask a --timeout in ms"; N is from the refusal's `max`; without it (an older runner's), or on a call that carries `own`, the message names no number |
 | runner | `deadline_passed` (a create's deadline passed while its disk was made: nothing made, the row failed) | `broker_upstream` (502), "the host could not make the sandbox in the time given; ask a longer --timeout", as a create the broker gives up on is (*Every call has a limit*). The time was the request's `timeout_ms` to give |
 | runner | `grant_refused` (with `grant` and `word`), at a create, a live change of grants or a resume of a running sandbox, whose grants hold that name | `broker_grant_refused`, with the `grant` and the `word` |
 | runner | `no_capabilities`, at a create with grants | `broker_grant_refused`, the create's first grant and `word: "unavailable"` |
@@ -1332,7 +1337,9 @@ back.
   `extend_max_ms` and the counts have no maximum. What follows is for a
   limit the client has.
 - **Durations and counts are clamped** to the client's caps: `timeout_ms`,
-  `extend`'s `ms`, `snapshot_expiry_ms` and `vcpus`. The response shows the
+  `extend`'s `ms`, `snapshot_expiry_ms` and `vcpus`. A `timeout_ms` of
+  `"none"` is never clamped: it is taken whole or refused (*A session with no
+  end*). The response shows the
   effective value in `expires_at`, `vcpus`, `snapshot` and `snapshot_expiry_ms`.
   `snapshot_expiry_ms` is null for a sandbox not kept. Clamping only
   ever narrows, so it can't widen anything. Both clients asked for it.
@@ -2969,7 +2976,10 @@ the runner does not answer, the resume goes by the row. The broker:
    `timeout_max_ms`; for a trusted client with none, refused past the
    broker's ceiling, and by the runner's `too_long` past its `max_lifetime_secs`),
    and it is stored once the boot has succeeded, so every later resume that
-   names none uses it, and the sandbox object shows it. A resume of a
+   names none uses it, and the sandbox object shows it. A `"none"`, given or
+   stored, is a session with no end; a stored one is judged again against the
+   config in force, and refused in words when the client no longer has
+   `timeout_max_ms = "none"` (*A session with no end*). A resume of a
    sandbox that is already running refuses a `timeout_ms`
    (`broker_not_running`): it boots nothing, so there is no session to give a
    length to (a running session's length is `extend`'s);
@@ -4016,7 +4026,8 @@ error.
   - There are no mid-run quota stops. A running session's overrun is bounded
     by `timeout_max_ms`, which caps a session's whole lifetime, extends
     included (see *Limits*). For a trusted client with no `timeout_max_ms`,
-    the runner's `max_lifetime_secs` bounds it (*Trusted clients*).
+    the runner's `max_lifetime_secs` bounds it (*Trusted clients*). A session
+    with no end has no such bound: its usage is charged when it ends.
 
 ### Trusted clients
 
@@ -4082,6 +4093,56 @@ none. A limit that is written holds as it does for any client.
   to hold it under, and hostside-check holds it to the runner's maximum.
 - **A command's `timeout_ms`** is not clamped for a trusted client with no
   `timeout_max_ms`: the session's end bounds every command.
+- **A session with no end.** `timeout_max_ms = "none"`, on a trusted client
+  alone, lets its sessions have no end. On any other client the config is
+  refused at load (`client <name>: timeout_max_ms = "none" (sessions with no
+  end) is for a trusted client alone: write trusted = true, or a number of
+  ms`). Nobody has it by default: a trusted client that leaves the key out
+  keeps the meaning above (the runner's maximum, or a year) and may not ask
+  for no end. For a session with an end, the client has the limits of one
+  that left the key out.
+  - **Asking:** `"timeout_ms": "none"` on a create, a copy (a create with
+    `source.from`) and a resume. A client without the key is refused,
+    `broker_bad_request`, "timeout_ms \"none\" (a session with no end) needs
+    timeout_max_ms = \"none\" for this client in the broker's config, which
+    only a trusted client may have; ask a number of ms", and never clamped.
+    Left out, a create gets the default length as ever: `timeout_default_ms`
+    stays a number, and so does an environment's default `timeout_ms` and a
+    command's. The sandbox's stored length is `"none"` then (`timeout_ms` in
+    its object), and a resume that names none reuses it, judged again against
+    the config in force: a client that no longer has the key is refused,
+    "NAME's stored session length is \"none\" (no end), which needs
+    timeout_max_ms = \"none\" for this client, and it no longer has it;
+    resume it with a timeout_ms", and nothing boots.
+  - **The host agrees too:** the broker asks the runner for
+    `"deadline_ms": "none"`, which only a runner with `[limits]
+    max_lifetime_secs = "none"` takes (docs/runner.md, *No deadline*). Any
+    other refuses it (`too_long`), answered `broker_bad_request` in words
+    (*Refusals*); a runner from before it refuses the word as a body it cannot
+    read, which the broker answers as it answers any `bad_request` of the
+    runner's. hostside-check reports a client with `"none"` whose runner has a
+    number.
+  - **Shown:** the running sandbox's `expires_at` is `"none"`, wherever that
+    field is (the create's and resume's answers, a list, a sandbox's own
+    object), and `hostsided ps` says `"deadline": "none"` (`--json`) and `no
+    end`. It is `"none"` only where the runner said so: `null` keeps its
+    meaning.
+  - **An extend** of such a session is refused, `broker_bad_request`, "NAME's
+    session has no end: there is none to move; a stop ends it", and the runner
+    is not asked. A stop, the guest's own end, an operator's stop or revoke,
+    the idle stop (`idle_secs`), a budget's caps at the next create, resume
+    and command, and every other rule work as before. A broker restarted on a
+    config that takes `"none"` away ends no session that runs: it goes on
+    with no end, and the next ask is refused. (A runner's reload that takes
+    its own `"none"` away does the same: docs/runner.md.)
+  - **Going back to a broker from before** this: it does not know `"none"`, and
+    finds no stored length on such a sandbox. Give a `timeout_ms` with its
+    next resume there: one that leaves it out gets a session that ends at
+    once. A length that broker stores is the newer one, and holds after coming
+    forward again: a stored number is never read as `"none"`.
+  - **Its network:** a named network grant with `"until": "withdrawn"` (*Network
+    grants*) gives such a session a network that stays until it is withdrawn;
+    `default` keeps its clock (`open_secs`), as on any sandbox.
 - **Every other key keeps its meaning and its default** on a trusted client:
   `budget` (its running cap and CPU caps are how clients share a host),
   `long_calls_max`, `idle_secs`, `persistent_unused_secs`, `evictable`,

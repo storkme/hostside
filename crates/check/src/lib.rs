@@ -288,7 +288,9 @@ impl Finding {
 ///    session's start before it calls the runner, so its deadline is within the
 ///    runner's bound, short of a backward step of the wall clock between the two
 ///    or a row from before the broker kept its start (HS-51). The broker's keep
-///    times are not set against it.
+///    times are not set against it. A client whose `timeout_max_ms = "none"` needs
+///    the runner's `max_lifetime_secs = "none"` too, and a runner with `"none"` has
+///    no maximum to set a client against.
 /// 9. A broker that serves a deleted sandbox's console for a while (`[logs]
 ///    retention_secs` over 0) has a runner that keeps some (`limits.consoles_kept_max_bytes`
 ///    over 0).
@@ -696,23 +698,35 @@ fn on_runner(
             )),
         }
     }
-    // 8. A session's whole lifetime, extends included, from each start (HS-14).
-    let max_ms = lim.max_lifetime_secs.saturating_mul(1000);
-    let refused = format!("the runner refuses it (\"no deadline further than {} s after the session's start\"), and the broker answers broker_bad_request", lim.max_lifetime_secs);
+    // 8. A session's whole lifetime, extends included, from each start (HS-14). With no maximum
+    // at the runner, every length fits, and so does no end.
+    let Some(max_secs) = lim.max_lifetime_secs else { return };
+    if a.no_end() {
+        findings.push(Finding::error(
+            File::Broker,
+            format!("clients.{client}.timeout_max_ms"),
+            format!(
+                "\"none\" lets {client} ask for a session with no end, and the runner's limits.max_lifetime_secs is {max_secs} s, not \"none\": \
+                 every such create or resume fails, as the runner refuses it (too_long) and the broker answers broker_bad_request"
+            ),
+        ));
+    }
+    let max_ms = max_secs.saturating_mul(1000);
+    let refused = format!("the runner refuses it (\"no deadline further than {max_secs} s after the session's start\"), and the broker answers broker_bad_request");
     match a.timeout_max_ms() {
         Some(timeout_max) if timeout_max > max_ms => {
             let text = if a.timeout_default() > max_ms {
                 format!(
                     "{timeout_max} ms is more than the runner's limits.max_lifetime_secs ({} s), and so is the default {} ms a create gets: \
                      every create of {client} that asks for no timeout fails, as {refused}",
-                    lim.max_lifetime_secs,
+                    max_secs,
                     a.timeout_default()
                 )
             } else {
                 format!(
                     "{timeout_max} ms (a session's whole lifetime, extends included) is more than the runner's limits.max_lifetime_secs ({} s): \
                      a create or a resume that asks for the client's longest timeout fails, as {refused}; the default {} ms fits",
-                    lim.max_lifetime_secs,
+                    max_secs,
                     a.timeout_default()
                 )
             };
@@ -730,7 +744,7 @@ fn on_runner(
             format!(
                 "the default {} ms a create gets is more than the runner's limits.max_lifetime_secs ({} s): every create of {client} that asks for no timeout fails, as {refused}",
                 a.timeout_default(),
-                lim.max_lifetime_secs
+                max_secs
             ),
         )),
         _ => {}

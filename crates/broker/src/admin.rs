@@ -787,7 +787,10 @@ pub fn ps_json(conn: &Connection, live: &Live) -> Result<String, String> {
             let on_runner = match s.on_runner(live) {
                 OnRunner::Guest(g) => json!({
                     "state": g.state,
-                    "deadline": g.deadline_ms.filter(|_| g.running()).map(|d| rfc3339(d / 1000)),
+                    "deadline": match g.deadline_ms.filter(|_| g.running()) {
+                        Some(runner::Deadline::NoEnd) => json!(crate::rules::NO_END),
+                        d => json!(d.and_then(runner::Deadline::at).map(|d| rfc3339(d / 1000))),
+                    },
                     "disk_used_bytes": g.disk_used_bytes,
                 }),
                 OnRunner::Missing => guest("missing"),
@@ -825,8 +828,10 @@ pub fn ps_text(conn: &Connection, cfg: &Config, live: &Live, now_ms: i64) -> Res
         let runner_says = match r.on_runner(live) {
             OnRunner::Guest(g) => {
                 let mut s = clean(&g.state);
-                if let Some(d) = g.deadline_ms.filter(|_| g.running()) {
-                    s += &format!(", deadline in {}", duration((d - now_ms).max(0)));
+                match g.deadline_ms.filter(|_| g.running()) {
+                    Some(runner::Deadline::At(d)) => s += &format!(", deadline in {}", duration((d - now_ms).max(0))),
+                    Some(runner::Deadline::NoEnd) => s += ", no end",
+                    None => {}
                 }
                 s += &format!(", {} MiB used", g.disk_used_bytes >> 20);
                 s

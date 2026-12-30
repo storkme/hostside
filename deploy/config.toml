@@ -263,6 +263,7 @@ profiles = ["github", "deps-npm", "deps-rust", "deps-py"]
 # [clients.dev-tool]
 # listen = { uid = "dev" }
 # trusted = true
+# timeout_max_ms = "none"    # its sessions may have no end ("timeout_ms": "none", --timeout none); a trusted client's alone, and the runner needs max_lifetime_secs = "none" too. A named network grant with until = "withdrawn" keeps its network open; default keeps its clock
 # [clients.dev-tool.grants."model.messages"]
 
 # Capabilities (SPEC.md, *Capabilities*; docs/cap.md): a client's grants, by

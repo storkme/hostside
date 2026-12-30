@@ -2,7 +2,7 @@
 //! KiB/MiB/GiB, durations as 4m30s, times as how long ago or how soon.
 
 use crate::api::fields;
-use crate::units::{fmt_bytes, fmt_ms, fmt_rel, now_ms, parse_time_ms, when, MIB};
+use crate::units::{fmt_bytes, fmt_ms, fmt_rel, now_ms, parse_time_ms, when, MIB, NO_END};
 use serde_json::Value;
 
 /// Render a single untrusted answer value for a terminal.
@@ -245,10 +245,14 @@ fn names(v: Option<&Value>) -> Option<String> {
     Some(if a.is_empty() { "(none)".into() } else { hostside_client::display::escape_display(&a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")) })
 }
 
+
 /// When this sandbox next goes away by itself, as `in 4m30s`, or `-` for never: the session's
-/// `expires_at` when it has one (a running sandbox stops then), else the kept disk's
-/// `snapshot.expires_at` (a kept, stopped sandbox is deleted then).
+/// `expires_at` when it has one (a running sandbox stops then), `no end` for a session with
+/// none, else the kept disk's `snapshot.expires_at` (a kept, stopped sandbox is deleted then).
 fn expiry(v: &Value) -> String {
+    if v.get("expires_at").and_then(Value::as_str) == Some(NO_END) {
+        return "no end".into();
+    }
     let t = v.get("expires_at").and_then(Value::as_str).or_else(|| v.get("snapshot")?.get("expires_at")?.as_str());
     match t {
         Some(t) => answer_text(&when(t)),
@@ -507,8 +511,10 @@ pub fn sandbox(b: &Value) -> String {
         add("base image", hostside_client::display::escape_display(&base.chars().take(12).collect::<String>()));
     }
     for (k, label) in [("created_at", "created"), ("last_used_at", "last used"), ("expires_at", "expires")] {
-        if let Some(t) = b.get(k).and_then(Value::as_str) {
-            add(label, format!("{t} ({})", when(t)));
+        match b.get(k).and_then(Value::as_str) {
+            Some(NO_END) if k == "expires_at" => add(label, "no end".into()),
+            Some(t) => add(label, format!("{t} ({})", when(t))),
+            None => {}
         }
     }
     if let Some(snap) = b.get("snapshot").filter(|v| v.is_object()) {
@@ -590,7 +596,11 @@ pub fn memory_advice(b: &Value) -> Option<String> {
 
 /// The sandbox's session end, as `up`'s line and the changed-sandbox line say it:
 /// `session ends in 4m30s`. One helper, so the two wordings cannot drift apart.
+/// `session ends in 30m`, from a running sandbox's `expires_at`; `no end` for a session with none.
 pub fn session_ends(t: &str) -> String {
+    if t == NO_END {
+        return "no end".into();
+    }
     format!("session ends {}", answer_text(&when(t)))
 }
 
@@ -1366,6 +1376,14 @@ mod tests {
             assert!(has(&r, want), "{want}: {r:#?}");
         }
         assert!(!r.iter().any(|l| l.starts_with("protected")), "{r:#?}");
+    }
+
+    #[test]
+    fn a_session_with_no_end_says_so() {
+        let v = json!({"name": "sw-a-1", "status": "running", "expires_at": "none", "snapshot": null});
+        assert_eq!(expiry(&v), "no end");
+        assert_eq!(session_ends("none"), "no end");
+        assert!(changed(&v).contains(", no end"), "{}", changed(&v));
     }
 
     #[test]

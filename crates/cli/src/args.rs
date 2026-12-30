@@ -6,7 +6,7 @@
 //! program reads; the rules clap cannot see (cp's two sides, forward's listener, which of
 //! `--git` and `--from` came last) are checked here, in hostside's own words.
 
-use crate::units::{parse_duration_ms, parse_mib, parse_size};
+use crate::units::{parse_duration_ms, parse_mib, parse_session_timeout, parse_size, SessionTimeout};
 use clap::{ArgAction, ArgGroup, ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap::error::ErrorKind;
 use std::ffi::OsString;
@@ -298,13 +298,14 @@ pub struct CreateOpts {
     #[arg(
         long = "timeout",
         value_name = "DURATION",
-        value_parser = duration_ms,
-        help = "how long the session runs, e.g. 30m (clamped to the cap)",
+        value_parser = parse_session_timeout,
+        help = "how long the session runs, e.g. 30m (clamped to the cap), or none",
         long_help = "The session's lifetime: at its end the guest stops. A duration: 90 \
                      (seconds), 30m, 2h, 1h30m. Clamped to the cap. `hostside extend` pushes \
-                     it out later."
+                     it out later. `none`: no end, for a client the operator allows \
+                     (timeout_max_ms = \"none\"); any other is refused, never clamped."
     )]
-    timeout_ms: Option<u64>,
+    timeout_ms: Option<SessionTimeout>,
 
     #[arg(
         long = "wait",
@@ -1179,14 +1180,15 @@ pub enum Commands {
         #[arg(
             long = "timeout",
             value_name = "DURATION",
-            value_parser = duration_ms,
-            help = "how long the session runs, e.g. 30m (clamped to the cap)",
+            value_parser = parse_session_timeout,
+            help = "how long the session runs, e.g. 30m (clamped to the cap), or none",
             long_help = "The session's lifetime: at its end the guest stops. A duration: 90 \
                          (seconds), 30m, 2h, 1h30m. Clamped to the cap. `hostside extend` pushes \
                          it out later. It becomes the sandbox's timeout: a later resume that \
-                         names none uses it too."
+                         names none uses it too. `none`: no end, for a client the operator \
+                         allows (timeout_max_ms = \"none\")."
         )]
-        timeout_ms: Option<u64>,
+        timeout_ms: Option<SessionTimeout>,
         #[arg(
             long = "wait",
             value_name = "DURATION",
@@ -2096,7 +2098,7 @@ pub struct ImportOpts {
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
     pub disk_mib: Option<u64>,
-    pub timeout_ms: Option<u64>,
+    pub timeout_ms: Option<SessionTimeout>,
     pub wait_ms: Option<u64>,
     pub grants: Option<GrantSel>,
     pub for_ms: Option<u64>,
@@ -2150,7 +2152,7 @@ pub struct New {
     pub vcpus: Option<u64>,
     pub mem_mib: Option<u64>,
     pub disk_mib: Option<u64>,
-    pub timeout_ms: Option<u64>,
+    pub timeout_ms: Option<SessionTimeout>,
     pub wait_ms: Option<u64>,
     pub grants: Option<GrantSel>,
     /// `--for`: the limit of each `--grant` name.
@@ -2245,7 +2247,7 @@ pub enum Cmd {
     /// `open BOX NAME`: a named network grant given (proposal 0019). `until` is `--until` as typed.
     Open { name: String, grant: String, profiles: Vec<String>, allow: Vec<String>, for_ms: Option<u64>, until: Option<String> },
     Close { name: String, grant: String },
-    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<GrantSel>, for_ms: Option<u64>, own: OwnArgs },
+    Resume { name: String, disk_mib: Option<u64>, timeout_ms: Option<SessionTimeout>, wait_ms: Option<u64>, grants: Option<GrantSel>, for_ms: Option<u64>, own: OwnArgs },
     Protect { name: String },
     Unprotect { name: String },
     /// `drain`: the operator's switch on the control socket. `for_secs` is `--for`, in whole seconds.
@@ -3363,7 +3365,7 @@ mod tests {
                 vcpus: Some(2),
                 mem_mib: Some(1024),
                 disk_mib: Some(4096),
-                timeout_ms: Some(1_800_000),
+                timeout_ms: Some(SessionTimeout::Ms(1_800_000)),
                 wait_ms: None,
                 grants: Some(GrantSel::Set("work".into())),
                 for_ms: None,
@@ -3750,8 +3752,8 @@ mod tests {
         assert_eq!(cmd("resume sw-a-1 --disk 8G"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: Some(8192), timeout_ms: None, wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
         assert_eq!(cmd("resume sw-a-1 --grant a"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: None, grants: Some(GrantSel::Grants(vec!["a".into()])), for_ms: None, own: OwnArgs::default() });
         assert_eq!(cmd("resume sw-a-1 --wait 90s"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: None, wait_ms: Some(90_000), grants: None, for_ms: None, own: OwnArgs::default() });
-        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(7_200_000), wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
-        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(1_800_000), wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("resume sw-a-1 --timeout 2h"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(SessionTimeout::Ms(7_200_000)), wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
+        assert_eq!(cmd("start sw-a-1 --timeout 30m"), Cmd::Resume { name: "sw-a-1".into(), disk_mib: None, timeout_ms: Some(SessionTimeout::Ms(1_800_000)), wait_ms: None, grants: None, for_ms: None, own: OwnArgs::default() });
         assert_eq!(cmd("grants sw-a-1 --no-grants"), Cmd::Grants { name: "sw-a-1".into(), sel: GrantSel::None, for_ms: None });
         // `--for` (proposal 0016, `R-101`): taken beside a name on `grants`, `up`, `new` and `resume`;
         // whether a command has a name to limit is checked by the client's run, not here.
@@ -3945,7 +3947,7 @@ mod tests {
                 vcpus: Some(2),
                 mem_mib: Some(1024),
                 disk_mib: Some(8192),
-                timeout_ms: Some(1_800_000),
+                timeout_ms: Some(SessionTimeout::Ms(1_800_000)),
                 wait_ms: Some(600_000),
                 grants: Some(GrantSel::Grants(vec!["gh.read".into()])),
                 for_ms: Some(300_000),

@@ -130,6 +130,10 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
     // The body was read before the turn came: a stop may have landed meanwhile.
     session(&row)?;
     fill_legacy_times(app, &row).await?;
+    // A session with no end has no deadline to move: refused, and the runner is not asked.
+    if app.row(row.id)?.no_end_now() {
+        return Err(BrokerError::bad(format!("{}'s session has no end: there is none to move; a stop ends it", row.name)));
+    }
     // The refresh above may have filled in the expiry from the guest (a row from before
     // the broker kept it): build the deadline from the stored one, not the stale read.
     let expires = app.row(row.id)?.expires_ms.ok_or_else(|| {
@@ -164,14 +168,17 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
     };
     // `left` is `None` for a trusted client with no `timeout_max_ms`.
     let ms = left.map_or(ms, |left| ms.min(left));
-    let deadline = expires + ms as i64;
+    let deadline = i64::try_from(ms)
+        .ok()
+        .and_then(|ms| expires.checked_add(ms))
+        .ok_or_else(|| BrokerError::bad("the new end is too far away to be a time; extend less"))?;
     let r = meta
         .timings
         .timed("runner", app.runner_of(&row)?.deadline(row.vm_id.as_deref().unwrap_or(""), deadline))
         .await;
     match r {
         Ok(g) => {
-            let written = app.db().extended(row.id, g.deadline_ms);
+            let written = app.db().extended(row.id, g.deadline_at());
             if let Err(e) = written {
                 // Taken back, so the session ends when its row says (HS-286). Where the runner
                 // will not (that time has passed meanwhile, say), the guest is stopped, as
@@ -185,7 +192,7 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
                 }
                 return Err(e.into());
             }
-            audit(ctx, meta, kind::EXTEND, None, json!({"asked_ms": asked, "ms": ms, "expires_ms": g.deadline_ms}));
+            audit(ctx, meta, kind::EXTEND, None, json!({"asked_ms": asked, "ms": ms, "expires_ms": g.deadline_at()}));
         }
         // The runner moves only a running guest's deadline (docs/runner.md): a guest that
         // has ended, or is ending, is not running.

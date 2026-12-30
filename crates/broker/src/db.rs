@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     boot_asked_ms    INTEGER,         -- HS-251: unix ms a resume asked the runner to boot this row's session_id, its answer not settled; 1 where that session ran when its guest was lost, or as a stray (HS-320); NULL otherwise
     base             TEXT,            -- the image its last boot ran on, as the runner named it (HS-257); NULL when it named none
     net_grants       TEXT,            -- named network grants (proposal 0019): JSON object, name to {profiles, allow, until (unix ms or null), warned}; NULL for none
+    timeout_none     INTEGER NOT NULL DEFAULT 0, -- 1: the stored session length is none, a session with no end; read only where timeout_ms is NULL
+    no_end_sid       TEXT,            -- the session whose runner said it has no end (its deadline_ms is none); of any other session it says nothing
     UNIQUE(agent, name)
 );
 -- Outlives every sandbox and every retention policy. Only generated names
@@ -219,6 +221,11 @@ const ADDED: &[(&str, &str, &str)] = &[
     ("sandboxes", "stopped_reason", "TEXT"),
     // Named network grants (proposal 0019): a JSON object by name; NULL for none.
     ("sandboxes", "net_grants", "TEXT"),
+    // A session with no end: the stored length is "none", and the running session's runner said
+    // it has none (`no_end_sid`, that session's id). 0 and NULL in every row from before. A broker
+    // from before reads neither column: it sees such a row's timeout_ms and expires_ms, both NULL.
+    ("sandboxes", "timeout_none", "INTEGER NOT NULL DEFAULT 0"),
+    ("sandboxes", "no_end_sid", "TEXT"),
     ("commands", "status", "TEXT"),
     ("commands", "started_ms", "INTEGER"),
     ("commands", "ended_ms", "INTEGER"),
@@ -266,11 +273,15 @@ pub struct Row {
     pub snapshot_expires: Option<i64>,
     pub cwd: Option<String>,
     pub expires_ms: Option<i64>,
+    /// The runner said the running session has no end (`expires_ms` is then NULL).
+    pub expires_none: bool,
     pub started_ms: Option<i64>,
     pub tainted: bool,
     pub vm_id: Option<String>,
     pub runner: Option<String>,
     pub timeout_ms: Option<i64>,
+    /// The stored session length is `"none"`: [`Row::length`].
+    pub timeout_none: bool,
     pub env: Option<String>,
     pub mem_mb: Option<i64>,
     pub disk_mb: Option<i64>,
@@ -331,6 +342,21 @@ pub struct Row {
 }
 
 impl Row {
+    /// The stored session length, which a resume that asks for none reuses: `"none"`, or the
+    /// number, or none stored.
+    pub fn length(&self) -> Option<crate::rules::Length> {
+        if self.timeout_none {
+            return Some(crate::rules::Length::NoEnd);
+        }
+        self.timeout_ms.and_then(|ms| u64::try_from(ms).ok()).map(crate::rules::Length::Ms)
+    }
+
+    /// What the sandbox object's `expires_at` says of a running session: `"none"` when its
+    /// runner said it has no end, else its time; null when not running.
+    pub fn no_end_now(&self) -> bool {
+        self.status == "running" && self.expires_none
+    }
+
     /// When a kept workspace whose sandbox stops at `at` (unix ms) expires; `None`: never.
     pub fn expiry_from(&self, at: i64) -> Option<i64> {
         self.snapshot_expiry_ms.filter(|ms| *ms > 0).map(|ms| at.saturating_add(ms))
@@ -441,7 +467,7 @@ const COLS: &str = "id, name, agent, task, session_id, profile, persistent, vcpu
                     status, net_since, net_warned, delete_warned, reminded, snapshot_size, \
                     snapshot_expires, cwd, expires_ms, started_ms, tainted, vm_id, runner, timeout_ms, \
                     env, mem_mb, disk_mb, snapshot_expiry_ms, work, grants, cap_enabled, revoked, held, logs_until, grant_scopes, protected, \
-                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base, stopped_reason, net_grants";
+                    environment, environment_build, grant_limits, names, audit_asked, own, describe, grant_until, boot_asked_ms, base, stopped_reason, net_grants, timeout_none, no_end_sid";
 
 fn row(r: &SqlRow) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -493,6 +519,12 @@ fn row(r: &SqlRow) -> rusqlite::Result<Row> {
         base: r.get(45)?,
         stopped_reason: r.get(46)?,
         net_grants: r.get(47)?,
+        // A number beside a "none" was written by a broker from before the "none" columns, after
+        // it: the number is the newer. The session's own "none" is kept with the session's id,
+        // which that broker's next boot changes.
+        timeout_none: r.get::<_, bool>(48)? && r.get::<_, Option<i64>>("timeout_ms")?.is_none(),
+        expires_none: r.get::<_, Option<String>>(49)?.is_some_and(|sid| r.get::<_, Option<String>>("session_id").is_ok_and(|now| now == Some(sid)))
+            && r.get::<_, Option<i64>>("expires_ms")?.is_none(),
     })
 }
 
@@ -727,10 +759,12 @@ pub struct Resumed<'a> {
     pub net_warned: i64,
     pub started_ms: Option<i64>,
     pub expires_ms: Option<i64>,
+    /// The runner said the session has no end.
+    pub expires_none: bool,
     pub work: Option<&'a str>,
     pub audit_asked: bool,
     /// The resume's own timeout, else the row's stays.
-    pub timeout_ms: Option<i64>,
+    pub timeout: Option<crate::rules::Length>,
     /// The resume's own label, else the row's stays.
     pub task: Option<&'a str>,
 }
@@ -1076,7 +1110,7 @@ impl Db {
         now: i64,
         vm_id: &str,
         runner: &str,
-        timeout_ms: i64,
+        timeout: crate::rules::Length,
         env: &str,
         mem_mb: i64,
         disk_mb: i64,
@@ -1110,10 +1144,11 @@ impl Db {
         tx.execute("INSERT INTO sandbox_names VALUES (?1, ?2)", params![client, name])?;
         tx.execute(
             "INSERT INTO sandboxes (agent, task, session_id, profile, persistent, vcpus, created, last_used, status, reminded,
-                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names, audit_asked, name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![client, task, session_id, profile, persistent, vcpus, now, vm_id, runner, timeout_ms, env,
-                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow, audit_asked, name],
+                                    vm_id, runner, timeout_ms, env, mem_mb, disk_mb, snapshot_expiry_ms, grants, cap_enabled, revoked, names, audit_asked, name, timeout_none)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'starting', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![client, task, session_id, profile, persistent, vcpus, now, vm_id, runner,
+                    match timeout { crate::rules::Length::Ms(ms) => i64::try_from(ms).ok(), crate::rules::Length::NoEnd => None }, env,
+                    mem_mb, disk_mb, snapshot_expiry_ms, grants_json, cap_enabled, revoked, allow, audit_asked, name, timeout == crate::rules::Length::NoEnd],
         )?;
         let id = self.conn.last_insert_rowid();
         tx.commit()?;
@@ -1166,8 +1201,8 @@ impl Db {
     pub fn create_running(&self, id: i64, sid: &str, now: i64, net_since: Option<i64>, started_ms: i64, guest: &crate::runner::Guest) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = ?1, last_used = ?2, net_since = ?3, reminded = ?2,
-             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7, base = ?9 WHERE id = ?8 AND status = 'starting'",
-            params![sid, now, net_since, started_ms, guest.deadline_ms, guest.work, crate::rules::SANDBOX_CWD, id, guest.image],
+             started_ms = ?4, expires_ms = ?5, work = ?6, cwd = ?7, base = ?9, no_end_sid = CASE WHEN ?10 THEN ?1 END WHERE id = ?8 AND status = 'starting'",
+            params![sid, now, net_since, started_ms, guest.deadline_at(), guest.work, crate::rules::SANDBOX_CWD, id, guest.image, guest.no_end()],
         )?;
         Ok(n == 1)
     }
@@ -1224,8 +1259,15 @@ impl Db {
         self.conn.execute(
             "UPDATE sandboxes SET status = 'running', session_id = COALESCE(?1, session_id), profile = ?2, last_used = ?3, delete_warned = 0,
              net_since = ?4, net_warned = ?5, started_ms = ?6, expires_ms = ?7, work = ?8, names = ?10, audit_asked = ?11,
-             timeout_ms = COALESCE(?12, timeout_ms), task = COALESCE(?13, task), boot_asked_ms = NULL, stopped_reason = NULL WHERE id = ?9",
-            params![r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked, r.timeout_ms, r.task],
+             timeout_ms = CASE WHEN ?14 = 1 THEN NULL ELSE COALESCE(?12, timeout_ms) END, task = COALESCE(?13, task), boot_asked_ms = NULL, stopped_reason = NULL,
+             timeout_none = COALESCE(?14, timeout_none), no_end_sid = CASE WHEN ?15 THEN COALESCE(?1, session_id) END WHERE id = ?9",
+            params![
+                r.sid, r.profile, r.now, r.net_since, r.net_warned, r.started_ms, r.expires_ms, r.work, id, r.names, r.audit_asked,
+                r.timeout.and_then(|t| match t { crate::rules::Length::Ms(ms) => i64::try_from(ms).ok(), crate::rules::Length::NoEnd => None }),
+                r.task,
+                r.timeout.map(|t| t == crate::rules::Length::NoEnd),
+                r.expires_none
+            ],
         )?;
         Ok(())
     }
@@ -1250,10 +1292,10 @@ impl Db {
     }
 
     /// The start and expiry of a session from before the broker kept them, as its guest has them.
-    pub fn set_session_times(&self, id: i64, started_ms: Option<i64>, expires_ms: Option<i64>) -> rusqlite::Result<()> {
+    pub fn set_session_times(&self, id: i64, started_ms: Option<i64>, expires_ms: Option<i64>, expires_none: bool) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2 WHERE id = ?3",
-            params![started_ms, expires_ms, id],
+            "UPDATE sandboxes SET started_ms = ?1, expires_ms = ?2, no_end_sid = CASE WHEN ?4 THEN session_id END WHERE id = ?3",
+            params![started_ms, expires_ms, id, expires_none],
         )?;
         Ok(())
     }
@@ -2466,7 +2508,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         db.set_status(r.id, "running").unwrap();
         let resumed = Resumed {
             sid: Some("sbx_2"), profile: "deny-all", names: None, now: 50, net_since: None, net_warned: 0, started_ms: Some(50),
-            expires_ms: Some(99000), work: Some("rw"), audit_asked: false, timeout_ms: None, task: None,
+            expires_ms: Some(99000), work: Some("rw"), audit_asked: false, timeout: None, task: None, expires_none: false,
         };
         db.resumed(r.id, &resumed).unwrap();
         assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason, None);
@@ -2567,7 +2609,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         db.next_id().unwrap();
         assert_eq!(seen(&db, "a counter"), [FULL]);
         let id = db
-            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, true, 1, 0, "v-x-1", "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, true, 1, 0, "v-x-1", "r", crate::rules::Length::Ms(1000), "{}", 1024, 2048, 0, &[], false, false, false)
             .unwrap()
             .0;
         assert_eq!(seen(&db, "a sandbox"), [FULL]);
@@ -2733,7 +2775,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// A build sandbox as a `PUT` finds one: kept and stopped.
     fn stopped_sandbox(db: &Db, n: i64) -> i64 {
         let id = db
-            .insert_starting("assistant", None, None, None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", 1000, "{}", 1024, 2048, 0, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, &format!("s-{n}"), "deny-all", None, true, 1, 0, &format!("v-x-{n}"), "r", crate::rules::Length::Ms(1000), "{}", 1024, 2048, 0, &[], false, false, false)
             .unwrap()
             .0;
         db.conn.execute("UPDATE sandboxes SET status = 'stopped' WHERE id = ?1", params![id]).unwrap();
@@ -2840,7 +2882,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             0,
             &format!("v-{tag}-1"),
             "r",
-            1000,
+            crate::rules::Length::Ms(1000),
             "{}",
             1024,
             2048,
@@ -2902,7 +2944,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("broker.db")).unwrap();
         let starting = |db: &Db, client: &str, chosen: Option<&str>, env: Option<&str>| {
-            db.insert_starting(client, chosen, env, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+            db.insert_starting(client, chosen, env, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", crate::rules::Length::Ms(1), "{}", 1, 1, 0, &[], false, false, false)
                 .unwrap()
         };
         // A chosen name.
@@ -2945,7 +2987,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     fn a_discarded_probes_id_is_not_used_again() {
         let db = Db::open(Path::new(":memory:")).unwrap();
         let starting = |client: &str| {
-            db.insert_starting(client, None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+            db.insert_starting(client, None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", crate::rules::Length::Ms(1), "{}", 1, 1, 0, &[], false, false, false)
                 .unwrap()
                 .0
         };
@@ -3000,7 +3042,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         }
         db.conn.execute("DELETE FROM sandboxes", []).unwrap();
         let (id, _) = db
-            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", crate::rules::Length::Ms(1), "{}", 1, 1, 0, &[], false, false, false)
             .unwrap();
         assert_eq!(id, 42);
         drop(db);
@@ -3029,7 +3071,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let path = dir.join("broker.db");
         let db = Db::open(&path).unwrap();
         let (id, name) = db
-            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", 1, "{}", 1, 1, 0, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, "s-1", "deny-all", None, false, 1, 1, "v-1", "host1", crate::rules::Length::Ms(1), "{}", 1, 1, 0, &[], false, false, false)
             .unwrap();
         assert_eq!(name, "assistant-1");
         drop(db);
@@ -3046,6 +3088,36 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         drop(db);
         let db = Db::open(&path).unwrap();
         assert!(db.name_taken("assistant", "assistant-1").unwrap(), "a deleted row's name stays spent across an open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A broker from before the "none" columns writes numbers beside a "none" it does not know:
+    /// the number, the newer, holds. And a "none" given after a number leaves no number behind.
+    #[test]
+    fn a_number_an_older_broker_stored_is_never_read_as_no_end() {
+        use crate::rules::Length;
+        let dir = std::env::temp_dir().join(format!("sbx-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broker.db");
+        Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
+        let db = Db::open(&path).unwrap();
+        let row = || db.one("name = 'sw-assistant-1'", []).unwrap().unwrap();
+        let id = row().id;
+        let none = Resumed {
+            sid: None, profile: "deny-all", now: 1, net_since: None, net_warned: 0, names: None, started_ms: Some(1),
+            expires_ms: None, work: None, audit_asked: false, timeout: Some(Length::NoEnd), task: None, expires_none: true,
+        };
+        db.conn.execute("UPDATE sandboxes SET timeout_ms = 5000 WHERE id = ?1", [id]).unwrap();
+        db.resumed(id, &none).unwrap();
+        assert_eq!((row().timeout_ms, row().length(), row().no_end_now()), (None, Some(Length::NoEnd), true));
+        // The older broker's resume with a length.
+        db.conn.execute("UPDATE sandboxes SET timeout_ms = 7000, expires_ms = 99000 WHERE id = ?1", [id]).unwrap();
+        assert_eq!((row().length(), row().no_end_now(), row().expires_ms), (Some(Length::Ms(7000)), false, Some(99000)));
+        // Its next session, of which the runner gave no deadline: not known, never no end.
+        db.conn.execute("UPDATE sandboxes SET session_id = 's-next', expires_ms = NULL WHERE id = ?1", [id]).unwrap();
+        assert!(!row().no_end_now());
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -3065,7 +3137,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(!db.wal_owed.load(Relaxed), "a fresh open truncates");
         let tag = db.tag();
         let (id, _) = db
-            .insert_starting("bot", None, None, None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", 60000, r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false, false)
+            .insert_starting("bot", None, None, None, "s-1", "deny-all", None, false, 1, crate::now(), &format!("v-{tag}-1"), "r", crate::rules::Length::Ms(60000), r#"{"PROBE":"wal-owed-value"}"#, 512, 2048, 0, &[], false, false, false)
             .unwrap();
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
@@ -3143,7 +3215,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let now = crate::now();
         let seven = |client: &str, persistent: bool| {
             let (_, name) = db
-                .insert_starting(client, None, None, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
+                .insert_starting(client, None, None, None, "s-1", "deny-all", None, persistent, 1, now, &format!("v-{tag}-{client}"), "r", crate::rules::Length::Ms(60000), "{}", 1024, 2048, 604800000, &[], false, false, false)
                 .unwrap();
             db.conn
                 .execute(
@@ -3157,7 +3229,7 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let implicit = seven("assistant", true);
         let asked = seven("bot", true);
         let (_, plain) = db
-            .insert_starting("assistant", None, None, None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", 60000, "{}", 1024, 2048, 604800000, &[], false, false, false)
+            .insert_starting("assistant", None, None, None, "s-2", "deny-all", None, false, 1, now, &format!("v-{tag}-np"), "r", crate::rules::Length::Ms(60000), "{}", 1024, 2048, 604800000, &[], false, false, false)
             .unwrap();
         // An explicit ask under the old clamp: three days, kept.
         db.conn

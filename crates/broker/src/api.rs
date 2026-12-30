@@ -621,7 +621,8 @@ fn object(cfg: &crate::config::Config, r: &Row, live: Option<&Live>, show_grants
         json!({"size_bytes": live.and_then(|l| l.disk_used_bytes).or(r.snapshot_size),
                "expires_at": r.snapshot_expires.map(ms)})
     });
-    let expires = r.expires_ms.filter(|_| status == "running").map(ms);
+    // A session with no end says so, as its runner did: never read from a missing deadline.
+    let expires = if status == "running" && r.expires_none { json!(rules::NO_END) } else { json!(r.expires_ms.filter(|_| status == "running").map(ms)) };
     let mut o = json!({
         "name": r.name, "task": r.task, "status": status,
         // Why it is stopped, when it is (`null` otherwise): the `stopped` notice's `reason`, or `stop`.
@@ -636,7 +637,7 @@ fn object(cfg: &crate::config::Config, r: &Row, live: Option<&Live>, show_grants
         "mem_mb": r.mem_mb, "disk_mb": r.disk_mb,
         "mem_mib": r.mem_mb, "disk_mib": r.disk_mb,
         "disk_used_bytes": live.and_then(|l| l.disk_used_bytes),
-        "timeout_ms": r.timeout_ms,
+        "timeout_ms": r.length(),
         // The image its last boot ran on (HS-257): null from before, or when the runner named none.
         "base": r.base,
     });
@@ -1445,7 +1446,7 @@ fn session(row: &Row) -> Result<String, BrokerError> {
 /// them. A guest that is not `running` (ended, or stopping) is `broker_not_running`, and
 /// nothing is recorded.
 async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
-    if row.started_ms.is_some() && row.expires_ms.is_some() {
+    if row.started_ms.is_some() && (row.expires_ms.is_some() || row.expires_none) {
         return Ok(());
     }
     let id = row.vm_id.clone().ok_or_else(BrokerError::internal)?;
@@ -1457,7 +1458,7 @@ async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
     if g.state != "running" {
         return Err(BrokerError::not_running(row));
     }
-    app.db().set_session_times(row.id, g.started_ms, g.deadline_ms)?;
+    app.db().set_session_times(row.id, g.started_ms, g.deadline_at(), g.no_end())?;
     Ok(())
 }
 
@@ -1979,11 +1980,13 @@ mod tests {
             snapshot_expires: None,
             cwd: None,
             expires_ms: None,
+            expires_none: false,
             started_ms: None,
             tainted: false,
             vm_id: Some("v-abcdef-1".into()),
             runner: Some("host1".into()),
             timeout_ms: Some(1000),
+            timeout_none: false,
             env: None,
             mem_mb: Some(1024),
             disk_mb: Some(2048),

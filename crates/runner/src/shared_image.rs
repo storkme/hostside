@@ -33,6 +33,7 @@ use tokio::time::Instant;
 
 use crate::image::Ident;
 use crate::os::off_the_async_thread;
+use crate::runtime::by;
 
 /// The directory of every copy, under the state directory.
 pub const DIR: &str = "shared-images";
@@ -60,7 +61,7 @@ pub struct Copy {
 pub enum CopyError {
     /// The state filesystem has no room for it over its reserve.
     NoRoom(String),
-    /// The boot's deadline came first. A copy under way goes on, and is kept for the next boot.
+    /// The boot's deadline, or the longest such a wait may take, came first. A copy under way goes on, and is kept for the next boot.
     Deadline,
     /// Anything else, in the host's words.
     Failed(String),
@@ -183,15 +184,15 @@ impl SharedImages {
 
     /// The copy for the client's `key`, checked to hold the image whose hash is `want`: the one
     /// made already, or one made now. A boot that finds a copy under way waits for it until
-    /// `deadline`. Room is asked as for a disk: the state filesystem keeps `reserve` free over
+    /// `deadline`, and `runtime::IMAGE_WAIT` at most. Room is asked as for a disk: the state filesystem keeps `reserve` free over
     /// the copy's bytes. Everything that touches the file system runs in a blocking task.
-    pub async fn ensure(&self, key: &str, want: &str, reserve: u64, deadline: Instant) -> Result<Copy, CopyError> {
+    pub async fn ensure(&self, key: &str, want: &str, reserve: u64, deadline: Option<Instant>) -> Result<Copy, CopyError> {
         if !valid_key(key) {
             return Err(CopyError::Failed("a key that is not 64 lower-case hex".into()));
         }
         let key = key.to_string();
         let lock = self.copies.lock().unwrap().entry(key.clone()).or_default().clone();
-        let held = tokio::time::timeout_at(deadline, lock.lock_owned()).await.map_err(|_| CopyError::Deadline)?;
+        let held = by(deadline, lock.lock_owned()).await.ok_or(CopyError::Deadline)?;
         let (image, root, want, made, pool, cleared) = (self.image.clone(), self.root.clone(), want.to_string(), self.made.clone(), self.in_flight.clone(), self.cleared.clone());
         #[cfg(test)]
         let panic_in_copy = self.panic_in_copy.load(Ordering::SeqCst);
@@ -230,10 +231,10 @@ impl SharedImages {
             *held = Some(c.clone());
             Ok(c)
         });
-        match tokio::time::timeout_at(deadline, work).await {
-            Err(_) => Err(CopyError::Deadline),
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => Err(CopyError::Failed(format!("the copy's thread: {e}"))),
+        match by(deadline, work).await {
+            None => Err(CopyError::Deadline),
+            Some(Ok(r)) => r,
+            Some(Err(e)) => Err(CopyError::Failed(format!("the copy's thread: {e}"))),
         }
     }
 }
@@ -374,8 +375,8 @@ mod tests {
         (path, hash)
     }
 
-    fn later() -> Instant {
-        Instant::now() + Duration::from_secs(60)
+    fn later() -> Option<Instant> {
+        Some(Instant::now() + Duration::from_secs(60))
     }
 
     /// The key the broker makes for a client's name.
@@ -515,7 +516,7 @@ mod tests {
         // Another boot holds the client's lock (a copy under way).
         let lock = s.copies.lock().unwrap().entry(k).or_default().clone();
         let held = lock.clone().lock_owned().await;
-        let e = s.ensure(&key("alice"), &hash, 1, Instant::now() + Duration::from_millis(50)).await.unwrap_err();
+        let e = s.ensure(&key("alice"), &hash, 1, Some(Instant::now() + Duration::from_millis(50))).await.unwrap_err();
         assert_eq!(e, CopyError::Deadline);
         drop(held);
         assert!(s.ensure(&key("alice"), &hash, 1, later()).await.is_ok());
@@ -612,7 +613,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let bob = s.ensure(&key("bob"), &hash, 1, Instant::now() + Duration::from_secs(10)).await;
+        let bob = s.ensure(&key("bob"), &hash, 1, Some(Instant::now() + Duration::from_secs(10))).await;
         assert!(bob.is_ok(), "{bob:?}");
         assert!(!hung.is_finished(), "the other copy still hangs");
         drop(go);

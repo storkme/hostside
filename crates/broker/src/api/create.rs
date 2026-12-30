@@ -412,7 +412,7 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
         now(),
         &vm_id,
         runner,
-        plan.timeout_ms as i64,
+        plan.timeout_ms,
         &vars.to_string(),
         plan.mem_mb,
         copied.disk_mb,
@@ -456,7 +456,7 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
     // The session's lifetime runs from here, on the broker's clock: the
     // deadline's base, and the start its extends are measured from.
     let started_ms = now_ms();
-    let deadline_ms = started_ms + plan.timeout_ms as i64;
+    let deadline_ms = plan.timeout_ms.deadline_from(started_ms);
     let guest_opts = Boot {
         client: &ctx.client,
         sandbox: &new.name,
@@ -563,6 +563,8 @@ fn refusal(call: &Call, plan: &rules::CreatePlan, new: &Starting, runner: &str, 
     // client's to know; every other answer is mapped as ever.
     call.own_part
         .and_then(|_| runner::own_refusal(&e, client, name, runner, "a create"))
+        // A session with no end on a runner whose max_lifetime_secs is a number: in its own words.
+        .or_else(|| (plan.timeout_ms == rules::Length::NoEnd).then(|| runner::no_end_refused(&e)).flatten())
         .unwrap_or_else(|| runner::map_create_err(e, client, name, &plan.grants, runner))
 }
 

@@ -75,7 +75,7 @@ pub struct CreatePlan {
     pub profile: Profile,
     pub persistent: bool,
     pub vcpus: i64,
-    pub timeout_ms: u64,
+    pub timeout_ms: Length,
     /// The kept workspace's lifetime after a stop, in ms (persistent only).
     pub snapshot_expiry_ms: u64,
     pub mem_mb: i64,
@@ -476,6 +476,51 @@ fn opt_vcpus(cfg: &Config, client: &str, m: &Map<String, Value>) -> Result<Optio
     }
 }
 
+/// A session's length: milliseconds, or no end (`"timeout_ms": "none"`, for a client whose
+/// `timeout_max_ms = "none"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Length {
+    Ms(u64),
+    NoEnd,
+}
+
+/// The word for [`Length::NoEnd`], in a request, the sandbox object and the runner's call.
+pub const NO_END: &str = "none";
+
+impl serde::Serialize for Length {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Length::Ms(ms) => s.serialize_u64(*ms),
+            Length::NoEnd => s.serialize_str(NO_END),
+        }
+    }
+}
+
+impl Length {
+    /// The deadline of a session of this length that starts at `start_ms`.
+    pub fn deadline_from(self, start_ms: i64) -> crate::runner::Deadline {
+        match self {
+            Length::Ms(ms) => crate::runner::Deadline::At(start_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))),
+            Length::NoEnd => crate::runner::Deadline::NoEnd,
+        }
+    }
+}
+
+/// A session's `timeout_ms` (a create's, a copy's, a resume's): as [`opt_time`] judges a number,
+/// or `"none"`, which only a client with `timeout_max_ms = "none"` may ask, and any other is
+/// refused in words, never clamped.
+pub fn opt_length(a: &ClientCfg, m: &Map<String, Value>) -> Result<Option<Length>, BrokerError> {
+    if m.get("timeout_ms").and_then(Value::as_str) == Some(NO_END) {
+        if !a.no_end() {
+            return Err(BrokerError::bad(
+                "timeout_ms \"none\" (a session with no end) needs timeout_max_ms = \"none\" for this client in the broker's config, which only a trusted client may have; ask a number of ms",
+            ));
+        }
+        return Ok(Some(Length::NoEnd));
+    }
+    Ok(opt_time(m, "timeout_ms", a.timeout_max_ms())?.map(Length::Ms))
+}
+
 /// A time (`timeout_ms`, an extend's `ms`): clamped to `max` where the client has one, else
 /// passed on and refused past [`TIME_CEILING_MS`].
 pub fn opt_time(m: &Map<String, Value>, k: &str, max: Option<u64>) -> Result<Option<u64>, BrokerError> {
@@ -600,7 +645,7 @@ pub fn plan_create(
         ));
     }
     let vcpus = opt_vcpus(cfg, client, m)?.unwrap_or(1) as i64;
-    let timeout = opt_time(m, "timeout_ms", a.timeout_max_ms())?.unwrap_or_else(|| a.timeout_default());
+    let timeout = opt_length(a, m)?.unwrap_or_else(|| Length::Ms(a.timeout_default()));
     // Sizes are refused over the cap, never clamped (SPEC.md, *Limits*). A trusted client with
     // no cap of its own is refused only past the broker's ceiling; the runner judges the rest.
     let mem_mb = opt_pos(m, "mem_mb", "mem_mib")?.unwrap_or(a.mem_mib_default);
@@ -2069,12 +2114,12 @@ mod tests {
         let body = json!({"task": "web", "vcpus": 9, "timeout_ms": 99_999_999, "profile": "docs"});
         let p = plan("assistant", body).unwrap();
         assert_eq!((p.task.as_deref(), p.vcpus, p.persistent), (Some("web"), 2, false));
-        assert_eq!(p.timeout_ms, 600_000, "clamped to timeout_max_ms");
+        assert_eq!(p.timeout_ms, Length::Ms(600_000), "clamped to timeout_max_ms");
         assert_eq!((p.mem_mb, p.disk_mb), (512, 2048), "the defaults (512 MiB of memory since 2026-12-06)");
         assert_eq!(p.profile, cfg().clients["assistant"].profile("docs").unwrap());
         assert!(p.source_git.is_none() && p.source_from.is_none());
         let p = plan("assistant", json!({})).unwrap();
-        assert_eq!(p.timeout_ms, 300_000);
+        assert_eq!(p.timeout_ms, Length::Ms(300_000));
         assert_eq!((p.profiles, p.profile), (vec!["deny-all".to_string()], Profile::DenyAll));
         assert_eq!(p.env.len(), 0);
         let p = plan("bot", json!({"vcpus": 2})).unwrap();
@@ -2092,7 +2137,7 @@ mod tests {
         ))
         .unwrap();
         let omitted = plan_create(&c, "assistant", &secrets(), json!({}).as_object().unwrap(), &[]).unwrap();
-        assert_eq!(omitted.timeout_ms, 480_000, "uses client timeout_default_ms when omitted");
+        assert_eq!(omitted.timeout_ms, Length::Ms(480_000), "uses client timeout_default_ms when omitted");
 
         let explicit = plan_create(
             &c,
@@ -2102,7 +2147,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(explicit.timeout_ms, 120_000, "explicit timeout_ms overrides default");
+        assert_eq!(explicit.timeout_ms, Length::Ms(120_000), "explicit timeout_ms overrides default");
 
         let clamped = plan_create(
             &c,
@@ -2112,7 +2157,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(clamped.timeout_ms, 600_000, "explicit timeout_ms still clamps to timeout_max_ms");
+        assert_eq!(clamped.timeout_ms, Length::Ms(600_000), "explicit timeout_ms still clamps to timeout_max_ms");
     }
 
     #[test]
@@ -3227,10 +3272,10 @@ mod tests {
     fn a_trusted_client_with_no_limits_is_not_clamped_and_is_refused_past_the_brokers_ceilings() {
         // Not clamped: the runner judges what is over its maximum.
         let p = tplan("free", json!({"vcpus": 16, "mem_mib": 1_048_576, "disk_mib": 16_777_216, "timeout_ms": 31_536_000_000u64})).unwrap();
-        assert_eq!((p.vcpus, p.mem_mb, p.disk_mb, p.timeout_ms), (16, 1_048_576, 16_777_216, 31_536_000_000));
+        assert_eq!((p.vcpus, p.mem_mb, p.disk_mb, p.timeout_ms), (16, 1_048_576, 16_777_216, Length::Ms(31_536_000_000)));
         // A create that asks for nothing gets the defaults, as ever.
         let p = tplan("free", json!({})).unwrap();
-        assert_eq!((p.vcpus, p.mem_mb, p.disk_mb, p.timeout_ms), (1, 512, 2048, 300_000));
+        assert_eq!((p.vcpus, p.mem_mb, p.disk_mb, p.timeout_ms), (1, 512, 2048, Length::Ms(300_000)));
         // One past a ceiling is the broker's own `broker_bad_request`, naming it.
         for (body, said) in [
             (json!({"vcpus": 17}), "vcpus 17 is over 16, the most any host allows"),
@@ -3254,7 +3299,7 @@ mod tests {
         // vcpus clamped to the budget's stated number; memory and disk refused over their caps;
         // the timeout clamped.
         let p = tplan("written", json!({"vcpus": 9, "timeout_ms": 999_999})).unwrap();
-        assert_eq!((p.vcpus, p.timeout_ms), (3, 60_000));
+        assert_eq!((p.vcpus, p.timeout_ms), (3, Length::Ms(60_000)));
         let e = tplan("written", json!({"mem_mib": 2048})).unwrap_err();
         assert_eq!((e.status, e.code), (StatusCode::FORBIDDEN, "broker_quota"));
         assert!(e.message.contains("mem_mib_max (1024)"), "{}", e.message);
@@ -3266,7 +3311,7 @@ mod tests {
     #[test]
     fn a_client_without_the_key_is_clamped_and_refused_as_before() {
         let p = tplan("plain", json!({"vcpus": 9, "timeout_ms": 99_999_999})).unwrap();
-        assert_eq!((p.vcpus, p.timeout_ms), (2, 1_800_000));
+        assert_eq!((p.vcpus, p.timeout_ms), (2, Length::Ms(1_800_000)));
         let e = tplan("plain", json!({"mem_mib": 2000})).unwrap_err();
         assert_eq!(e.code, "broker_quota");
         assert_eq!(e.message, "2000 MiB of memory is over plain's mem_mib_max (1024)");

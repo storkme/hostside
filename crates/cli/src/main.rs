@@ -21,6 +21,7 @@ mod style;
 mod term;
 
 use hostside_client::{api, cp, ndjson, units};
+use hostside_client::units::SessionTimeout;
 
 use api::{fields, pct, sb, Client, Error};
 use args::{Cmd, CompletionShell, EnvSave, GitFetch, GitPush, GrantSel, Global, Loc, New, Run, Source};
@@ -552,12 +553,14 @@ fn create_body(n: &New) -> Value {
         ("vcpus", n.vcpus),
         (fields::MEM, n.mem_mib),
         (fields::DISK, n.disk_mib),
-        ("timeout_ms", n.timeout_ms),
         ("wait_ms", n.wait_ms),
     ] {
         if let Some(v) = v {
             body[k] = json!(v);
         }
+    }
+    if let Some(t) = n.timeout_ms {
+        body["timeout_ms"] = Value::from(t);
     }
     if let Some(sel) = &n.grants {
         grants_into(&mut body, sel);
@@ -637,13 +640,13 @@ fn logs_query(tail: Option<u64>, no_follow: bool) -> String {
     if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) }
 }
 
-fn resume_body(disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<&GrantSel>) -> Value {
+fn resume_body(disk_mib: Option<u64>, timeout_ms: Option<SessionTimeout>, wait_ms: Option<u64>, grants: Option<&GrantSel>) -> Value {
     let mut body = json!({});
     if let Some(d) = disk_mib {
         body[fields::DISK] = json!(d);
     }
     if let Some(t) = timeout_ms {
-        body["timeout_ms"] = json!(t);
+        body["timeout_ms"] = Value::from(t);
     }
     if let Some(sel) = grants {
         grants_into(&mut body, sel);
@@ -1334,7 +1337,7 @@ async fn renew(c: &Client, name: &str, allow_open_key_file: bool, json_out: bool
 
 /// `resume`: what each name is supplied by, the limits it keeps, and the start.
 #[allow(clippy::too_many_arguments)]
-async fn resume(c: &Client, name: &str, disk_mib: Option<u64>, timeout_ms: Option<u64>, wait_ms: Option<u64>, grants: Option<&GrantSel>, for_ms: Option<u64>, own: &args::OwnArgs, json_out: bool) -> Result<i32, Error> {
+async fn resume(c: &Client, name: &str, disk_mib: Option<u64>, timeout_ms: Option<SessionTimeout>, wait_ms: Option<u64>, grants: Option<&GrantSel>, for_ms: Option<u64>, own: &args::OwnArgs, json_out: bool) -> Result<i32, Error> {
     let mut body = resume_body(disk_mib, timeout_ms, wait_ms, grants);
     let (fields, read, pending) = supply_resume(c, name, grants, own).await?;
     // `--grant-set` and `--no-grants` replace the stored names, and keep no limit: nothing
@@ -2918,7 +2921,7 @@ mod tests {
     fn bodies_carry_only_what_was_given() {
         assert_eq!(create_body(&New::default()), json!({}));
         assert_eq!(resume_body(None, None, None, None), json!({}));
-        let n = New { mem_mib: Some(512), disk_mib: Some(2048), timeout_ms: Some(1_800_000), ..New::default() };
+        let n = New { mem_mib: Some(512), disk_mib: Some(2048), timeout_ms: Some(SessionTimeout::Ms(1_800_000)), ..New::default() };
         assert_eq!(create_body(&n), json!({"mem_mb": 512, "disk_mb": 2048, "timeout_ms": 1_800_000}));
         let n = New { grants: Some(GrantSel::Set("work".into())), ..New::default() };
         assert_eq!(create_body(&n), json!({"grant_set": "work"}));
@@ -2926,7 +2929,8 @@ mod tests {
         let n = New { wait_ms: Some(600_000), ..New::default() };
         assert_eq!(create_body(&n), json!({"wait_ms": 600_000}));
         assert_eq!(resume_body(None, None, Some(90_000), None), json!({"wait_ms": 90_000}));
-        assert_eq!(resume_body(None, Some(7_200_000), None, None), json!({"timeout_ms": 7_200_000}));
+        assert_eq!(resume_body(None, Some(SessionTimeout::Ms(7_200_000)), None, None), json!({"timeout_ms": 7_200_000}));
+        assert_eq!(resume_body(None, Some(SessionTimeout::NoEnd), None, None), json!({"timeout_ms": "none"}));
         // --no-keep is a false, sent: it overrides an environment's keeping default.
         assert_eq!(create_body(&New { no_keep: true, ..New::default() }), json!({"persistent": false}));
         assert_eq!(create_body(&New { keep: Some(0), ..New::default() }), json!({"persistent": true}));

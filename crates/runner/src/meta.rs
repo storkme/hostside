@@ -29,6 +29,44 @@ pub const REASON_OUT_OF_MEMORY: &str = "out_of_memory";
 pub const REASON_KILLED: &str = "killed";
 pub const REASON_RESTART: &str = "runner_restart";
 
+/// A session's deadline: milliseconds since the Unix epoch, or none (`max_lifetime_secs =
+/// "none"` alone allows it). `"none"` on the wire and in the record, a string, so a runner from
+/// before it (whose `deadline_ms` was a number) refuses the call and cannot read the record,
+/// and a field left out is never read as none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deadline {
+    At(i64),
+    NoEnd,
+}
+
+/// The word for [`Deadline::NoEnd`].
+pub const NO_END: &str = "none";
+
+impl Serialize for Deadline {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Deadline::At(ms) => s.serialize_i64(*ms),
+            Deadline::NoEnd => s.serialize_str(NO_END),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Deadline {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            At(i64),
+            Word(String),
+        }
+        match Wire::deserialize(d) {
+            Ok(Wire::At(ms)) => Ok(Deadline::At(ms)),
+            Ok(Wire::Word(w)) if w == NO_END => Ok(Deadline::NoEnd),
+            _ => Err(serde::de::Error::custom("a deadline is milliseconds since the Unix epoch, or \"none\"")),
+        }
+    }
+}
+
 /// The usage of one session: CPU from the guest's cgroup, the duration from the runner's
 /// monotonic clock, the bytes and the names from the proxy's last counters.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -122,8 +160,11 @@ pub struct Meta {
     /// When the current (or last) session was booted (its guest said `ready`).
     #[serde(default)]
     pub started_ms: Option<i64>,
+    /// The current session's deadline: `"none"` for a session with no end, which goes back to
+    /// null at its end, so a runner from before can read a stopped guest's record. A stopped
+    /// guest otherwise keeps its last session's.
     #[serde(default)]
-    pub deadline_ms: Option<i64>,
+    pub deadline_ms: Option<Deadline>,
     #[serde(default)]
     pub boot_ms: Option<u64>,
     /// The workspace's outcome at the last boot: `rw`, `ro` or `none`.
@@ -220,5 +261,44 @@ mod tests {
         assert_eq!(v2["last_end"], serde_json::Value::Null);
         assert_eq!(v2["state"], "stopped");
         assert_eq!(v2["deadline_ms"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_deadline_is_a_number_or_none_and_nothing_else() {
+        let read = |t: &str| serde_json::from_str::<Deadline>(t).map_err(|e| e.to_string());
+        assert_eq!(read("1764419400000"), Ok(Deadline::At(1764419400000)));
+        assert_eq!(read(r#""none""#), Ok(Deadline::NoEnd));
+        for t in [r#""None""#, r#""never""#, "null", "1.5", "true", r#""""#] {
+            assert_eq!(read(t), Err("a deadline is milliseconds since the Unix epoch, or \"none\"".into()), "{t}");
+        }
+        assert_eq!(serde_json::to_value(Deadline::NoEnd).unwrap(), serde_json::json!("none"));
+        assert_eq!(serde_json::to_value(Deadline::At(5)).unwrap(), serde_json::json!(5));
+        // In the record: null is none known, never no end.
+        let rec = r#"{"id":"v-1","state":"running","vcpus":1,"mem_mib":1024,"disk_size_bytes":1,"session_start_ms":1,"deadline_ms":null}"#;
+        assert_eq!(serde_json::from_str::<Meta>(rec).unwrap().deadline_ms, None);
+        let rec = rec.replace("null", r#""none""#);
+        assert_eq!(serde_json::from_str::<Meta>(&rec).unwrap().deadline_ms, Some(Deadline::NoEnd));
+    }
+
+    #[test]
+    fn the_body_before_refuses_none() {
+        // Every runner before took `deadline_ms` as a required `i64` (CreateBody, StartBody,
+        // DeadlineBody): a broker's "none" is refused by it, `bad_request`, never booted with
+        // something else; and so is the record a session with no end writes while it runs.
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)] // the field is read by serde alone
+        struct Before {
+            deadline_ms: i64,
+        }
+        assert!(serde_json::from_str::<Before>(r#"{"deadline_ms":"none"}"#).is_err());
+        assert!(serde_json::from_str::<Before>(r#"{}"#).is_err());
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct RecordBefore {
+            #[serde(default)]
+            deadline_ms: Option<i64>,
+        }
+        assert!(serde_json::from_str::<RecordBefore>(r#"{"deadline_ms":"none"}"#).is_err());
+        assert!(serde_json::from_str::<RecordBefore>(r#"{"deadline_ms":null}"#).is_ok());
     }
 }

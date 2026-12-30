@@ -565,3 +565,156 @@ async fn a_resume_naming_the_grants_a_row_cannot_have_is_refused() {
     let bare = h.call("foreman", "POST", &sb(&name, "/resume"), Some(json!({}))).await;
     assert_eq!(bare.status, 200, "{}", say(&bare));
 }
+
+// ---- a session with no end ----
+
+/// The harness's clients, `foreman` (trusted, `timeout_max_ms` left out) and `plain` as in
+/// [`clients`], and `endless`: trusted, with `timeout_max_ms = "none"`.
+fn no_end_clients(s: String) -> String {
+    let s = clients(s);
+    let line = s.lines().find(|l| l.starts_with("listen = { path = ") && l.contains("/foreman/")).unwrap().replace("/foreman/", "/endless/");
+    format!("{s}\n[clients.endless]\n{line}\ntrusted = true\ntimeout_max_ms = \"none\"\npersistent_allowed = true\n")
+}
+
+fn get(r: &Resp) -> Value {
+    assert!(r.status == 200 || r.status == 201, "{}", say(r));
+    r.json()
+}
+
+#[tokio::test]
+async fn a_session_with_no_end_is_asked_shown_and_has_nothing_to_extend() {
+    let h = start_with(no_end_clients).await;
+    // A runner whose max_lifetime_secs is a number refuses it; the broker says so in words.
+    let said = bad_request(&create(&h, "endless", json!({"timeout_ms": "none"})).await);
+    assert_eq!(said, "this host allows no session without an end (the runner's max_lifetime_secs is 1440 min, not \"none\"); ask a --timeout in ms");
+    h.fake.lock().unwrap().limits.no_end = true;
+    // Asked of the runner as the word, and shown as it.
+    let r = create(&h, "endless", json!({"timeout_ms": "none", "persistent": true})).await;
+    let o = get(&r);
+    assert_eq!((&o["status"], &o["expires_at"], &o["timeout_ms"]), (&json!("running"), &json!("none"), &json!("none")), "{o}");
+    let name = o["name"].as_str().unwrap().to_string();
+    let boot = h.reqs().into_iter().rfind(|q| q.method == "POST" && q.path == "/v1/vms").unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&boot.body).unwrap()["deadline_ms"], "none");
+    assert_eq!(get(&h.call("endless", "GET", &sb(&name, ""), None).await)["expires_at"], "none");
+    let listed = get(&h.call("endless", "GET", "/v1/sandboxes", None).await);
+    let item = listed["sandboxes"].as_array().unwrap().iter().find(|s| s["name"] == name.as_str()).unwrap().clone();
+    assert_eq!(item["expires_at"], "none", "{item}");
+    // Nothing to extend: refused in words, the runner not asked.
+    let asked = h.reqs().len();
+    let said = bad_request(&h.call("endless", "POST", &sb(&name, "/extend"), Some(json!({"ms": 60_000}))).await);
+    assert_eq!(said, format!("{name}'s session has no end: there is none to move; a stop ends it"));
+    assert!(!h.reqs()[asked..].iter().any(|q| q.path.ends_with("/deadline")), "the runner was not asked");
+    // A stop ends it as any other: not running, so its expires_at is null.
+    let stopped = h.stop("endless", &name).await.json();
+    assert_eq!((&stopped["status"], &stopped["expires_at"], &stopped["timeout_ms"]), (&json!("stopped"), &Value::Null, &json!("none")), "{stopped}");
+    // A resume that asks for none reuses the stored "none".
+    let o = get(&h.call("endless", "POST", &sb(&name, "/resume"), Some(json!({}))).await);
+    assert_eq!((&o["expires_at"], &o["timeout_ms"]), (&json!("none"), &json!("none")), "{o}");
+    let start = h.reqs().into_iter().rfind(|q| q.path.ends_with("/start")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&start.body).unwrap()["deadline_ms"], "none");
+    // A resume with a number gives it an end, and keeps the number.
+    h.stop("endless", &name).await;
+    let o = get(&h.call("endless", "POST", &sb(&name, "/resume"), Some(json!({"timeout_ms": 60_000}))).await);
+    assert_eq!(o["timeout_ms"], 60_000);
+    assert!(o["expires_at"].as_str().unwrap().ends_with('Z'), "{o}");
+    // ...and a resume with "none" takes it away again.
+    h.stop("endless", &name).await;
+    let o = get(&h.call("endless", "POST", &sb(&name, "/resume"), Some(json!({"timeout_ms": "none"}))).await);
+    assert_eq!((&o["expires_at"], &o["timeout_ms"]), (&json!("none"), &json!("none")), "{o}");
+    // A copy may have none too.
+    h.stop("endless", &name).await;
+    let o = get(&create(&h, "endless", json!({"timeout_ms": "none", "source": {"from": name}})).await);
+    assert_eq!(o["expires_at"], "none", "{o}");
+}
+
+#[tokio::test]
+async fn no_end_is_refused_in_words_for_a_client_without_it_and_never_clamped() {
+    let h = start_with(no_end_clients).await;
+    h.fake.lock().unwrap().limits.no_end = true;
+    let words = "timeout_ms \"none\" (a session with no end) needs timeout_max_ms = \"none\" for this client in the broker's config, which only a trusted client may have; ask a number of ms";
+    for client in ["foreman", "plain", "bounded"] {
+        assert_eq!(bad_request(&create(&h, client, json!({"timeout_ms": "none"})).await), words, "{client}");
+    }
+    let s = h.create("foreman", json!({"timeout_ms": 60_000, "persistent": true})).await;
+    h.stop("foreman", &s).await;
+    assert_eq!(bad_request(&h.call("foreman", "POST", &sb(&s, "/resume"), Some(json!({"timeout_ms": "none"}))).await), words);
+    assert_eq!(h.status_of(&s), "stopped");
+    // Another word is no length at all.
+    let said = bad_request(&create(&h, "endless", json!({"timeout_ms": "never"})).await);
+    assert_eq!(said, "timeout_ms must be a positive integer");
+    // A command's timeout is not a session's: "none" is no number there.
+    let e = h.create("endless", json!({"timeout_ms": 60_000})).await;
+    let r = h.call("endless", "POST", &sb(&e, "/commands"), Some(json!({"command": "true", "timeout_ms": "none"}))).await;
+    assert_eq!(bad_request(&r), "timeout_ms must be a positive integer");
+}
+
+/// A broker restart with such a guest running keeps it running with no end; a restart on a
+/// config that takes "none" away leaves it running so, and refuses the next, and a resume of its
+/// stored "none", in words.
+#[tokio::test]
+async fn a_broker_restart_keeps_a_session_with_no_end_and_a_config_without_it_refuses_the_next() {
+    let h = start_with(no_end_clients).await;
+    h.fake.lock().unwrap().limits.no_end = true;
+    let o = get(&create(&h, "endless", json!({"timeout_ms": "none", "persistent": true})).await);
+    let name = o["name"].as_str().unwrap().to_string();
+    let again = restart(&h, |s| s).await;
+    sweep_on(&again, 0).await;
+    let o = get(&h.call("endless", "GET", &sb(&name, ""), None).await);
+    assert_eq!((&o["status"], &o["expires_at"]), (&json!("running"), &json!("none")), "{o}");
+    drop(again);
+    // "none" taken away: the session that runs goes on, with no end.
+    let capped = restart(&h, |s| s.replace("timeout_max_ms = \"none\"\n", "")).await;
+    sweep_on(&capped, 0).await;
+    let o = get(&h.call("endless", "GET", &sb(&name, ""), None).await);
+    assert_eq!((&o["status"], &o["expires_at"]), (&json!("running"), &json!("none")), "{o}");
+    let words = "timeout_ms \"none\" (a session with no end) needs timeout_max_ms = \"none\" for this client in the broker's config, which only a trusted client may have; ask a number of ms";
+    assert_eq!(bad_request(&create(&h, "endless", json!({"timeout_ms": "none"})).await), words);
+    // Its stored "none" is judged again at a resume: refused, never given another length.
+    h.stop("endless", &name).await;
+    let said = bad_request(&h.call("endless", "POST", &sb(&name, "/resume"), Some(json!({}))).await);
+    assert_eq!(said, format!("{name}'s stored session length is \"none\" (no end), which needs timeout_max_ms = \"none\" for this client, and it no longer has it; resume it with a timeout_ms"));
+    assert_eq!(h.status_of(&name), "stopped");
+    let o = get(&h.call("endless", "POST", &sb(&name, "/resume"), Some(json!({"timeout_ms": 60_000}))).await);
+    assert_eq!(o["timeout_ms"], 60_000);
+}
+
+#[test]
+fn check_config_takes_no_end_on_a_trusted_client_alone() {
+    let (code, out, err) = check(&client_table("endless", "trusted = true\ntimeout_max_ms = \"none\"\n"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.lines().any(|l| l.starts_with("client endless: trusted:") && l.contains("session the runner's max_lifetime_secs, or no end (written),")), "{out}");
+    let (code, out, err) = check(&client_table("plain", "timeout_max_ms = \"none\"\n"));
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains("client plain: timeout_max_ms = \"none\" (sessions with no end) is for a trusted client alone: write trusted = true, or a number of ms"), "{err}");
+    let (code, _, err) = check(&client_table("endless", "trusted = true\ntimeout_max_ms = \"never\"\n"));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("a number of ms, or \"none\" (a trusted client's sessions may have no end)"), "{err}");
+}
+
+/// What an always-on sandbox needs together: a session with no end and a network open until it is
+/// withdrawn, both kept by a stop and a resume that names neither.
+#[tokio::test]
+async fn a_resume_keeps_no_end_and_a_grant_until_withdrawn_together() {
+    let h = start_with(no_end_clients).await;
+    h.fake.lock().unwrap().limits.no_end = true;
+    let grant = json!({"reports": {"allow": ["x.example.com"], "until": "withdrawn"}});
+    let o = get(&create(&h, "endless", json!({"timeout_ms": "none", "persistent": true, "network": grant})).await);
+    let name = o["name"].as_str().unwrap().to_string();
+    assert_eq!((&o["expires_at"], &o["network"]), (&json!("none"), &grant), "{o}");
+    h.stop("endless", &name).await;
+    let o = get(&h.call("endless", "POST", &sb(&name, "/resume"), Some(json!({}))).await);
+    assert_eq!((&o["status"], &o["expires_at"], &o["network"]), (&json!("running"), &json!("none"), &grant), "{o}");
+    let start = h.reqs().into_iter().rfind(|q| q.path.ends_with("/start")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&start.body).unwrap()["names"], json!(["x.example.com"]));
+}
+
+/// An end no clock can count to is refused in words, and the runner is not asked.
+#[tokio::test]
+async fn an_extend_past_any_time_is_refused() {
+    let h = start_all().await;
+    let s = h.create("foreman", json!({"timeout_ms": 60_000})).await;
+    h.db().execute(&format!("UPDATE sandboxes SET expires_ms = {} WHERE name = '{s}'", i64::MAX - 1000), []).unwrap();
+    let r = h.call("foreman", "POST", &sb(&s, "/extend"), Some(json!({"ms": 60_000}))).await;
+    assert_eq!(bad_request(&r), "the new end is too far away to be a time; extend less");
+    assert!(h.reqs_to("POST", "/deadline").is_empty());
+}

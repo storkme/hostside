@@ -619,7 +619,7 @@ async fn a_body_over_the_runner_s_limit_is_refused_by_the_broker_and_never_sent(
         own: None,
         share_base_image: None, guest_cache_keep_mib: None,
     };
-    let deadline_ms = hostsided::now_ms() + 60_000;
+    let deadline_ms = hostsided::runner::Deadline::At(hostsided::now_ms() + 60_000);
     let disk = json!({"new_mib": 1024});
     runner.create("v-t-0", 1, 512, disk.clone(), &[], false, deadline_ms, opts(0)).await.unwrap();
     let len0 = h.reqs_to("POST", "/v1/vms").last().unwrap().body.len();

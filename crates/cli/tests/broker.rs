@@ -3094,3 +3094,40 @@ async fn commands_of_several_calls_ask_in_their_order() {
     let o = hs(&no, &["--json", "environment", "save", "env", "box"]).await;
     assert_eq!((o.code, o.stderr.as_str()), (1, "hostside: broker_test: no [HTTP 500]\n"), "nothing is said of a save that was refused");
 }
+
+/// `--timeout none`: a session with no end, for a client whose `timeout_max_ms = "none"` on a
+/// runner that allows it. `new`, `ls`, `show`, `resume` and `extend` say `no end`; `--json`
+/// passes the object through; another client's ask is refused in the broker's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_no_end() {
+    let h = start_with(|s| s.replace("timeout_max_ms = 2700000\n", "trusted = true\ntimeout_max_ms = \"none\"\n")).await;
+    h.fake.lock().unwrap().limits.no_end = true;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--keep", "--timeout", "none"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stderr.starts_with(&format!("sandbox {}  made  ·  no end  ·  kept;", o.stdout.trim())), "{o:?}");
+    let name = o.stdout.trim().to_string();
+    let o = hs(&sock, &["ls"]).await;
+    let line = o.stdout.lines().find(|l| l.starts_with(&name)).unwrap_or_else(|| panic!("{o:?}"));
+    assert!(line.contains("no end"), "{o:?}");
+    let o = hs(&sock, &["show", &name]).await;
+    assert!(o.stdout.lines().any(|l| l.contains("expires") && l.ends_with("no end")), "{o:?}");
+    let o = hs(&sock, &["--json", "show", &name]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+    assert_eq!((&v["expires_at"], &v["timeout_ms"]), (&json!("none"), &json!("none")), "{o:?}");
+    let o = hs(&sock, &["extend", &name, "10m"]).await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("session has no end: there is none to move"), "{o:?}");
+    assert_eq!(hs(&sock, &["stop", &name]).await.code, 0);
+    let o = hs(&sock, &["resume", &name, "--timeout", "none"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(o.stdout.contains("no end") || o.stderr.contains("no end"), "{o:?}");
+    // A word that is neither a duration nor none: refused before anything is sent.
+    let o = hs(&sock, &["new", "--timeout", "never"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("is not a duration (examples: 90, 30s, 5m, 1h30m, 500ms), or none for no end"), "{o:?}");
+    // A client the operator did not allow: the broker's words.
+    let o = hs(&h.sock("chatbot-a"), &["new", "--timeout", "none"]).await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("timeout_ms \"none\" (a session with no end) needs timeout_max_ms = \"none\""), "{o:?}");
+}

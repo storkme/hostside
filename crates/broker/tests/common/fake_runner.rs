@@ -189,6 +189,8 @@ pub struct Vm {
     pub session_start_ms: Option<i64>,
     pub started_ms: Option<i64>,
     pub deadline_ms: Option<i64>,
+    /// The session was booted with `"deadline_ms": "none"`: said `"none"` until it stops.
+    pub no_end: bool,
     pub boot_ms: Option<i64>,
     pub names: Vec<String>,
     pub any_name: bool,
@@ -253,7 +255,9 @@ impl Vm {
             "id": id, "state": self.state, "vcpus": self.vcpus, "mem_mib": self.mem_mib,
             "disk_size_bytes": self.disk_mib << 20, "disk_used_bytes": self.disk_used_bytes(),
             "session_start_ms": self.session_start_ms,
-            "started_ms": self.started_ms, "deadline_ms": self.deadline_ms, "boot_ms": self.boot_ms,
+            "started_ms": self.started_ms,
+            "deadline_ms": if self.no_end && self.state != "stopped" { json!("none") } else { json!(self.deadline_ms) },
+            "boot_ms": self.boot_ms,
             "work": self.work, "last_end": self.last_end, "image": self.image,
         });
         // As the runner's `meta.json`: `sealed` only when true.
@@ -278,6 +282,7 @@ impl Vm {
             session_start_ms: None,
             started_ms: None,
             deadline_ms: None,
+            no_end: false,
             boot_ms: None,
             names: vec![],
             any_name: false,
@@ -315,6 +320,8 @@ pub struct Limits {
     pub state_free_bytes: i64,
     pub state_reserve_bytes: i64,
     pub max_lifetime_secs: i64,
+    /// As `max_lifetime_secs = "none"`: no maximum, and a session may have no deadline.
+    pub no_end: bool,
 }
 
 impl Default for Limits {
@@ -328,6 +335,7 @@ impl Default for Limits {
             state_free_bytes: 100 << 30,
             state_reserve_bytes: 10 << 30,
             max_lifetime_secs: 86_400,
+            no_end: false,
         }
     }
 }
@@ -857,7 +865,7 @@ impl Fake {
         mem_mib: i64,
         names: Vec<String>,
         any_name: bool,
-        deadline_ms: i64,
+        deadline_ms: Option<i64>,
         opts: BootOpts,
     ) -> Result<(), Response> {
         let t = now_ms();
@@ -876,11 +884,12 @@ impl Fake {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "limit", "no slot free"));
         }
         // As the runner: a session starts at each boot, and runs at most `max_lifetime_secs` from it.
+        // A deadline of None is `"none"`, taken only with `no_end`.
         let max = lim.max_lifetime_secs * 1000;
-        if deadline_ms <= t {
+        if deadline_ms.is_some_and(|d| d <= t) {
             return Err(deadline_in_the_past());
         }
-        if deadline_ms > t + max {
+        if !lim.no_end && deadline_ms.is_none_or(|d| d > t + max) {
             return Err(over_limit("start", "max_lifetime_secs", lim.max_lifetime_secs, 0, 0));
         }
         let image = self.image.clone();
@@ -898,7 +907,8 @@ impl Fake {
         vm.any_name = any_name;
         vm.session_start_ms = Some(t);
         vm.started_ms = Some(t);
-        vm.deadline_ms = Some(deadline_ms);
+        vm.deadline_ms = deadline_ms;
+        vm.no_end = deadline_ms.is_none();
         vm.boot_ms = Some(self.boot_ms as i64);
         vm.work = self.work.clone();
         vm.daemon_entrypoint = opts.daemon_entrypoint;
@@ -1108,6 +1118,14 @@ fn valid_name(n: &str) -> bool {
 
 fn opt_i64(v: &Value, k: &str) -> Option<i64> {
     v.get(k)?.as_i64()
+}
+
+/// A create's or a start's `deadline_ms`: a number, or `"none"` (None), as the runner reads it.
+fn want_deadline(v: &Value) -> Result<Option<i64>, Response> {
+    match v.get("deadline_ms") {
+        Some(Value::String(w)) if w == "none" => Ok(None),
+        _ => want_i64(v, "deadline_ms").map(Some),
+    }
 }
 
 fn want_i64(v: &Value, k: &str) -> Result<i64, Response> {
@@ -1500,7 +1518,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let vcpus = want_i64(&jb, "vcpus")?;
             let mem_mib = want_i64(&jb, "mem_mib")?;
             let (names, any_name) = want_names(&jb)?;
-            let deadline_ms = want_i64(&jb, "deadline_ms")?;
+            let deadline_ms = want_deadline(&jb)?;
             let boot_opts = want_boot_opts(&jb)?;
             if vcpus <= 0 || mem_mib <= 0 {
                 return refuse(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1");
@@ -1652,7 +1670,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             let vcpus = want_i64(&jb, "vcpus")?;
             let mem_mib = want_i64(&jb, "mem_mib")?;
             let (names, any_name) = want_names(&jb)?;
-            let deadline_ms = want_i64(&jb, "deadline_ms")?;
+            let deadline_ms = want_deadline(&jb)?;
             let boot_opts = want_boot_opts(&jb)?;
             // As the runner (docs/runner.md, *Sealed guests*): the guest; then what is judged of
             // the body alone (the sizes, a deadline already past), for a sealed guest as for any;
@@ -1665,7 +1683,7 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
                     Some(_) if vcpus <= 0 || mem_mib <= 0 => Err(error(StatusCode::BAD_REQUEST, "bad_request", "vcpus and mem_mib are at least 1")),
                     Some(_) if vcpus > lim.vcpus_max => Err(over_limit("start", "vcpus_max", lim.vcpus_max, 0, 0)),
                     Some(_) if mem_mib > lim.mem_mib_max => Err(over_limit("start", "mem_mib_max", lim.mem_mib_max, 0, 0)),
-                    Some(_) if deadline_ms <= now_ms() => Err(deadline_in_the_past()),
+                    Some(_) if deadline_ms.is_some_and(|d| d <= now_ms()) => Err(deadline_in_the_past()),
                     Some(vm) if vm.state != "stopped" => Err(conflict(&said, "start", &vm.state)),
                     Some(vm) if vm.sealed => Err(conflict(&said, "start", "sealed")),
                     Some(_) => Ok(()),
@@ -1744,6 +1762,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             }
             if vm.state != "running" {
                 return Err(conflict(&said, "deadline", &vm.state));
+            }
+            if vm.no_end {
+                return refuse(StatusCode::BAD_REQUEST, "bad_request", "the session has no deadline: there is none to move");
             }
             // From the session's own start, as the runner's `check_lifetime`
             // (`session_start_ms`, falling back to the boot's end).
@@ -1982,7 +2003,7 @@ async fn boot_or_fail(
     mem_mib: i64,
     names: Vec<String>,
     any_name: bool,
-    deadline_ms: i64,
+    deadline_ms: Option<i64>,
     opts: BootOpts,
 ) -> Result<Response, Response> {
     let ms = {

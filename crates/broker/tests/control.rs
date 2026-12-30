@@ -1189,6 +1189,17 @@ async fn the_admin_shows_environments() {
     assert_eq!((&one["client"], &one["status"], &one["profiles"], &one["held"], &one["commands"]), (&json!("chatbot-a"), &json!("running"), &json!(["github"]), &json!(false), &json!([])));
     assert_eq!((&one["runner"], &one["on_runner"]["state"]), (&json!("host1"), &json!("running")), "{one}");
     assert!(one["on_runner"]["deadline"].is_string() && one["on_runner"]["disk_used_bytes"].is_u64(), "{one}");
+    // A session with no end, as its runner says it: "none", and `no end` in the text.
+    let no_end: std::collections::BTreeMap<String, hostsided::runner::Guest> = {
+        let mut f = h.fake.lock().unwrap();
+        f.vms.values_mut().filter(|v| v.state == "running").for_each(|v| v.no_end = true);
+        f.vms.iter().map(|(id, v)| (id.clone(), serde_json::from_value(v.obj(id)).unwrap())).collect()
+    };
+    let mut endless = std::collections::BTreeMap::new();
+    endless.insert("host1".to_string(), Ok(no_end));
+    assert_eq!(ps(&endless)["sandboxes"][0]["on_runner"]["deadline"], "none");
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &endless, hostsided::now_ms()).unwrap();
+    assert!(out.lines().any(|l| l.contains(&running) && l.contains("running, no end, ")), "{out}");
     // A runner that did not answer: `?`; one whose list lacks the disk: `missing`.
     let mut down = std::collections::BTreeMap::new();
     down.insert("host1".to_string(), Err("down".to_string()));

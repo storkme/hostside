@@ -451,6 +451,10 @@ impl Client {
         };
         let (now, v) = tokio::time::timeout(Duration::from_secs(5), look).await.ok()??;
         let at = v.get("expires_at")?.as_str()?;
+        // A session with no end did not run out of time: said so, and nothing else to do.
+        if at == crate::units::NO_END {
+            return Some("the sandbox's session has no end: it did not run out of time".into());
+        }
         if now < crate::units::parse_time_ms(at)? {
             return None;
         }
@@ -590,6 +594,7 @@ mod tests {
             ("Thu, 24 Dec 2026 00:19:14 GMT", r#"{"expires_at":"2026-12-24T00:19:02Z","persistent":false}"#),
             ("Thu, 24 Dec 2026 00:19:01 GMT", r#"{"expires_at":"2026-12-24T00:19:02Z","persistent":true}"#),
             ("Thu, 24 Dec 2026 00:19:14 GMT", r#"{"expires_at":null,"persistent":true}"#),
+            ("Thu, 24 Dec 2026 00:19:14 GMT", r#"{"expires_at":"none","persistent":true}"#),
         ];
         tokio::spawn(async move {
             for (date, body) in answers {
@@ -604,6 +609,7 @@ mod tests {
         assert!(c.time_ran_out("sw-a-1").await.unwrap().contains("hostside new --timeout"));
         assert_eq!(c.time_ran_out("sw-a-1").await, None);
         assert_eq!(c.time_ran_out("sw-a-1").await, None);
+        assert_eq!(c.time_ran_out("sw-a-1").await.as_deref(), Some("the sandbox's session has no end: it did not run out of time"));
         // Nobody answers.
         std::fs::remove_file(&sock).unwrap();
         assert_eq!(c.time_ran_out("sw-a-1").await, None);

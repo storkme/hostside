@@ -271,7 +271,7 @@ async fn ids_names_and_limits() {
     limits.mem_mib_max = 1024;
     limits.disk_mib_max = 128;
     limits.disks_max_bytes = 200 << 20;
-    limits.max_lifetime_secs = 3600;
+    limits.max_lifetime_secs = Some(3600);
     let (_dir, rt, _fake, server, sock) = setup("limits", limits, Some(1));
     let soon = now_ms() + 60_000;
     for (body, code) in [
@@ -363,7 +363,7 @@ async fn deadlines_end_the_guest_whatever_the_broker_does() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guest_is_resumed_whatever_the_age_of_its_create() {
     let mut limits = Limits::default();
-    limits.max_lifetime_secs = 3600;
+    limits.max_lifetime_secs = Some(3600);
     let (dir, rt, _fake, server, sock) = setup("lifetime-resume", limits, None);
     let (status, v) = create(&sock, "v-1", now_ms() + 60_000);
     assert_eq!(status, 201, "{v}");
@@ -409,7 +409,7 @@ async fn a_guest_is_resumed_whatever_the_age_of_its_create() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_past_max_lifetime_is_too_long() {
     let mut limits = Limits::default();
-    limits.max_lifetime_secs = 3600;
+    limits.max_lifetime_secs = Some(3600);
     let (_dir, rt, _fake, server, sock) = setup("lifetime-limit", limits, None);
     let far = now_ms() + 3600 * 1000 + 60_000;
     let too_long = |status: u16, body: &[u8]| {
@@ -440,6 +440,141 @@ async fn a_session_past_max_lifetime_is_too_long() {
     let (status, _, _) = http(&sock, "DELETE", "/v1/vms/v-1", None, &[]);
     assert_eq!(status, 204);
     server.abort();
+}
+
+/// `"deadline_ms": "none"`: refused, `too_long` with the limit, by a host whose
+/// `max_lifetime_secs` is a number, at a create and a start alike, with nothing made or moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_deadline_is_too_long_on_a_host_with_a_maximum() {
+    let mut limits = Limits::default();
+    limits.max_lifetime_secs = Some(3600);
+    let (_dir, rt, _fake, server, sock) = setup("no-end-refused", limits, None);
+    let too_long = |status: u16, body: &[u8]| {
+        assert_eq!(
+            (status, json(body)),
+            (400, serde_json::json!({"error": {"code": "too_long", "message": "no session without a deadline: this host's max_lifetime_secs is 3600 s, not \"none\"", "limit": "max_lifetime_secs", "max": 3600}})),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    };
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&no_end_create_body("v-2")), &[]);
+    too_long(status, &body);
+    assert!(rt.get("v-2").is_err(), "the refused create made nothing");
+    let (status, _) = create(&sock, "v-1", now_ms() + 60_000);
+    assert_eq!(status, 201);
+    assert_eq!(http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]).0, 200);
+    let stopped = get(&sock, "v-1");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&no_end_start_body()), &[]);
+    too_long(status, &body);
+    assert_eq!(get(&sock, "v-1"), stopped, "a refused start changes nothing");
+    // A field left out is not none: it is refused as ever.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(r#"{"vcpus":1,"mem_mib":512}"#), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{}", String::from_utf8_lossy(&body));
+    // Nor is null, or any other word.
+    for word in ["null", r#""None""#, r#""never""#] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&no_end_create_body("v-3").replace(r#""none""#, word)), &[]);
+        assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "bad_request"), "{word}: {}", String::from_utf8_lossy(&body));
+        assert!(json(&body)["error"]["message"].as_str().unwrap().contains("a deadline is milliseconds since the Unix epoch, or \"none\""), "{word}: {}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(rt.slots_held(), vec![None, None]);
+    server.abort();
+}
+
+fn no_end_create_body(id: &str) -> String {
+    format!(r#"{{"id":"{id}","vcpus":1,"mem_mib":1024,"disk":{{"new_mib":64}},"names":[],"any_name":false,"deadline_ms":"none"}}"#)
+}
+
+fn no_end_start_body() -> String {
+    r#"{"vcpus":1,"mem_mib":512,"names":[],"any_name":false,"deadline_ms":"none"}"#.to_string()
+}
+
+/// `max_lifetime_secs = "none"`: a session may have no deadline. It says `"none"`, in the answer
+/// and the record; it has none to move; it ends as any other (a stop here), and its end leaves
+/// null; a far deadline is taken whole. A reload that brings a maximum back lets the one that
+/// runs go on, and refuses the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_with_no_end() {
+    let mut limits = Limits::default();
+    limits.max_lifetime_secs = None;
+    let (dir, rt, _fake, server, sock) = setup("no-end", limits, None);
+    let on_disk = |id: &str| json(&std::fs::read(dir.path().join(format!("state/vms/{id}/meta.json"))).unwrap());
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&no_end_create_body("v-1")), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json(&body)["deadline_ms"], "none");
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], "none");
+    assert_eq!(on_disk("v-1")["deadline_ms"], "none", "the record says so");
+    assert!(rt.get("v-1").unwrap().live().unwrap().deadline.borrow().is_none(), "no timer is armed");
+
+    // No deadline to move: refused in words, and it has none still.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/deadline", Some(&format!(r#"{{"deadline_ms":{}}}"#, now_ms() + 60_000)), &[]);
+    assert_eq!((status, json(&body)["error"]["message"].as_str().unwrap()), (400, "the session has no deadline: there is none to move"), "{}", String::from_utf8_lossy(&body));
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], "none");
+
+    // A far deadline, with no maximum: taken, and said as asked, never wrapped.
+    let far = now_ms() + 1_000 * 365 * 86_400_000;
+    if cfg!(target_os = "linux") {
+        let (status, v) = create(&sock, "v-2", far);
+        assert_eq!(status, 201, "{v}");
+        let said = v["deadline_ms"].as_i64().unwrap();
+        assert!((said - far).abs() < 10_000, "{v}");
+        assert_eq!(http(&sock, "DELETE", "/v1/vms/v-2", None, &[]).0, 204);
+    }
+
+    // A reload that brings a maximum back: the session that runs goes on, with no deadline;
+    // a new one is refused.
+    let mut capped = (*rt.cfg()).clone();
+    capped.limits.max_lifetime_secs = Some(3600);
+    rt.apply_live(&capped);
+    assert_eq!(get(&sock, "v-1")["state"], "running");
+    assert_eq!(get(&sock, "v-1")["deadline_ms"], "none");
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&no_end_create_body("v-3")), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "too_long"), "{}", String::from_utf8_lossy(&body));
+
+    // It ends as any other: a stop. The record's deadline is null again.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v = json(&body);
+    assert_eq!((v["state"].as_str(), v["last_end"]["reason"].as_str(), &v["deadline_ms"]), (Some("stopped"), Some("halt"), &serde_json::Value::Null));
+    assert_eq!(on_disk("v-1")["deadline_ms"], serde_json::Value::Null);
+    // And it is not started again with none while the maximum is a number.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&no_end_start_body()), &[]);
+    assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "too_long"), "{}", String::from_utf8_lossy(&body));
+    let mut open = (*rt.cfg()).clone();
+    open.limits.max_lifetime_secs = None;
+    rt.apply_live(&open);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&no_end_start_body()), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(json(&body)["deadline_ms"], "none");
+    server.abort();
+}
+
+/// A runner that restarts under a session with no end ends it as any other (`runner_restart`),
+/// and its record's deadline is null; a record from before (a number, or none) reads as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_under_a_session_with_no_end() {
+    let mut limits = Limits::default();
+    limits.max_lifetime_secs = None;
+    let (dir, rt, _fake, server, sock) = setup("no-end-restart", limits, None);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&no_end_create_body("v-1")), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let (status, v) = create(&sock, "v-2", now_ms() + 60_000);
+    assert_eq!(status, 201, "{v}");
+    // A record the runner before wrote: no deadline_ms at all.
+    let state = dir.path().join("state");
+    let before = state.join("vms/v-3");
+    std::fs::create_dir_all(&before).unwrap();
+    std::fs::write(before.join("work.ext4"), b"").unwrap();
+    std::fs::write(before.join("meta.json"), r#"{"id":"v-3","state":"stopped","vcpus":1,"mem_mib":512,"disk_size_bytes":0,"session_start_ms":1}"#).unwrap();
+    server.abort();
+    let rt2 = Runtime::new(rt.cfg(), Arc::new(FakeLauncher::new()) as Arc<dyn hostside_runner::launcher::Launcher>);
+    rt2.reconcile();
+    let one = rt2.get("v-1").unwrap().meta();
+    assert_eq!((one.state, one.last_end.unwrap().reason.as_str(), one.deadline_ms), (State::Stopped, "runner_restart", None));
+    let record = json(&std::fs::read(state.join("vms/v-1/meta.json")).unwrap());
+    assert_eq!(record["deadline_ms"], serde_json::Value::Null, "{record}");
+    let two = rt2.get("v-2").unwrap().meta();
+    assert_eq!(two.deadline_ms, v["deadline_ms"].as_i64().map(hostside_runner::meta::Deadline::At), "a finite deadline stays, as ever");
+    assert_eq!(rt2.get("v-3").unwrap().meta().deadline_ms, None, "a record from before reads as none known");
 }
 
 /// A start that fails after its deadline was checked leaves the record's `session_start_ms`
@@ -2980,7 +3115,7 @@ fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
         mem_mib: 512,
         disk: hostside_runner::runtime::DiskSpec::New(64),
         policy: Policy { names: vec![], any_name: false },
-        deadline_ms: now_ms() + 60_000,
+        deadline_ms: hostside_runner::meta::Deadline::At(now_ms() + 60_000),
         daemon_entrypoint: None,
         bundle: None,
         cap_enabled: false,
@@ -3053,7 +3188,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
                 vcpus: 1,
                 mem_mib: 512,
                 policy: Policy { names: vec![], any_name: false },
-                deadline_ms: now_ms() + 60_000,
+                deadline_ms: hostside_runner::meta::Deadline::At(now_ms() + 60_000),
                 daemon_entrypoint: None,
                 bundle: None,
                 cap_enabled: false,
@@ -5714,7 +5849,7 @@ async fn every_listed_limit_is_the_runners() {
     limits.mem_budget_mib = 1500;
     limits.disk_mib_max = 256;
     limits.disks_max_bytes = 200 << 20;
-    limits.max_lifetime_secs = 3600;
+    limits.max_lifetime_secs = Some(3600);
     let (dir, _rt, _fake, server, sock) = setup("over", limits, None);
     let (status, v) = create(&sock, "g", now_ms() + 60_000);
     assert_eq!(status, 201, "{v}");

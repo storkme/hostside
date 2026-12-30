@@ -334,9 +334,11 @@ pub struct ClientCfg {
     #[serde(default)]
     pub environments_max: Option<u32>,
     /// A session's whole lifetime, extends included. 30 min when absent
-    /// (2026-12-06).
-    #[serde(default = "default_timeout_max_ms")]
-    pub timeout_max_ms: u64,
+    /// (2026-12-06). `"none"` (None), on a trusted client alone: its sessions may have no end
+    /// (`"timeout_ms": "none"`), and a session with an end has the limits of a trusted client
+    /// that left the key out ([`ClientCfg::timeout_max_ms`]).
+    #[serde(default = "default_timeout_max_ms", deserialize_with = "ms_or_none")]
+    pub timeout_max_ms: Option<u64>,
     /// The create timeout when `timeout_ms` is omitted; `None` keeps
     /// `timeout_max_ms.min(300_000)`.
     #[serde(default)]
@@ -656,8 +658,23 @@ pub const DEFAULT_EXTEND_MAX_MS: u64 = 600_000;
 /// the lesser of `timeout_max_ms` and this.
 pub const DEFAULT_CREATE_TIMEOUT_MS: u64 = 300_000;
 
-fn default_timeout_max_ms() -> u64 {
-    DEFAULT_TIMEOUT_MAX_MS
+fn default_timeout_max_ms() -> Option<u64> {
+    Some(DEFAULT_TIMEOUT_MAX_MS)
+}
+
+/// `timeout_max_ms`: a number of ms, or the word `"none"`.
+fn ms_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Ms(u64),
+        Word(String),
+    }
+    match Wire::deserialize(d) {
+        Ok(Wire::Ms(n)) => Ok(Some(n)),
+        Ok(Wire::Word(w)) if w == "none" => Ok(None),
+        _ => Err(serde::de::Error::custom("a number of ms, or \"none\" (a trusted client's sessions may have no end)")),
+    }
 }
 fn default_extend_max_ms() -> u64 {
     DEFAULT_EXTEND_MAX_MS
@@ -768,10 +785,17 @@ impl ClientCfg {
         self.limited(self.written.disk_mib_max).then_some(self.disk_mib_max)
     }
 
-    /// A session's whole lifetime; `None`: the runner's `max_lifetime_secs`. A number written for
-    /// "no limit" is held to [`FAR`], so that now and it add up.
+    /// A session's whole lifetime; `None`: the runner's `max_lifetime_secs`, for a trusted client
+    /// that left the key out or wrote `"none"`. A number written for "no limit" is held to
+    /// [`FAR`], so that now and it add up.
     pub fn timeout_max_ms(&self) -> Option<u64> {
-        self.limited(self.written.timeout_max_ms).then_some(self.timeout_max_ms.min(FAR as u64))
+        self.timeout_max_ms.filter(|_| self.limited(self.written.timeout_max_ms)).map(|m| m.min(FAR as u64))
+    }
+
+    /// Whether this client's sessions may have no end: `timeout_max_ms = "none"`, which a client
+    /// that is not trusted may not write (`validate`).
+    pub fn no_end(&self) -> bool {
+        self.trusted && self.timeout_max_ms.is_none()
     }
 
     /// One extend's most; `None`: no limit on one extend.
@@ -889,7 +913,7 @@ impl ClientCfg {
     /// (crates/check) holds the runner's `max_lifetime_secs` against.
     pub fn timeout_default(&self) -> u64 {
         self.timeout_default_ms
-            .unwrap_or_else(|| self.timeout_max_ms.min(DEFAULT_CREATE_TIMEOUT_MS))
+            .unwrap_or_else(|| self.timeout_max_ms.map_or(DEFAULT_CREATE_TIMEOUT_MS, |m| m.min(DEFAULT_CREATE_TIMEOUT_MS)))
     }
 
     /// How many environments this client may hold: its `environments_max`, 0 when absent, and 0
@@ -973,7 +997,8 @@ impl Config {
         ));
         parts.push(format!("mem {}", a.mem_mib_max().map_or_else(|| host("mem_mib_max"), |v| format!("{v} MiB (written)"))));
         parts.push(format!("disk {}", a.disk_mib_max().map_or_else(|| host("disk_mib_max"), |v| format!("{v} MiB (written)"))));
-        parts.push(format!("session {}", a.timeout_max_ms().map_or_else(|| host("max_lifetime_secs"), ms)));
+        let no_end = if a.no_end() { ", or no end (written)" } else { "" };
+        parts.push(format!("session {}{no_end}", a.timeout_max_ms().map_or_else(|| host("max_lifetime_secs"), ms)));
         parts.push(format!("extend {}", a.extend_max_ms().map_or_else(|| "no limit".to_string(), ms)));
         let count = |v: Option<i64>| v.map_or_else(|| "no count".to_string(), n);
         if a.persistent_allowed {
@@ -1786,7 +1811,7 @@ impl Config {
             row(key("mem_mib_max"), a.mem_mib_max(), 1, NONE, "");
             row(key("disk_mib_max"), a.disk_mib_max(), 1, NONE, "");
             row(key("workspaces_max"), a.workspaces_max, 1, NONE, "");
-            row(key("timeout_max_ms"), int(a.timeout_max_ms), 1, NONE, ": it is a session's whole lifetime, and 0 leaves no time to make a sandbox in");
+            row(key("timeout_max_ms"), a.timeout_max_ms.and_then(int), 1, NONE, ": it is a session's whole lifetime, and 0 leaves no time to make a sandbox in");
             row(key("idle_secs"), a.idle_secs, 0, NONE, " (0 disables idle stop)");
             row(key("persistent_unused_secs"), a.persistent_unused_secs, 0, FAR, " (0: idle time alone never deletes)");
             row(key("guest_cache_keep_mib"), a.guest_cache_keep_mib.map(i64::from), 64, NONE, " (leave it out for off)");
@@ -1884,6 +1909,11 @@ impl Config {
         if !a.persistent_allowed && a.environments_max.is_some_and(|n| n > 0) {
             p.push(format!(
                 "client {name}: environments_max above 0 needs persistent_allowed"
+            ));
+        }
+        if !a.trusted && a.timeout_max_ms.is_none() {
+            p.push(format!(
+                "client {name}: timeout_max_ms = \"none\" (sessions with no end) is for a trusted client alone: write trusted = true, or a number of ms"
             ));
         }
         if a.trusted && a.written.secret_env_allow {
@@ -2394,7 +2424,7 @@ mod tests {
         let cfg = Config::parse(BASE).unwrap();
         let a = &cfg.clients["assistant"];
         // 2026-12-06: 30 min and 10 min, and a create's memory 512 MiB.
-        assert_eq!(a.timeout_max_ms, 1_800_000);
+        assert_eq!(a.timeout_max_ms, Some(1_800_000));
         assert_eq!(a.extend_max_ms, 600_000);
         assert_eq!(a.mem_mib_default, 512);
         // The rest as it was.
@@ -2412,7 +2442,7 @@ mod tests {
         // Given, they are the client's own.
         let set = Config::parse(&with("timeout_max_ms = 900000\nextend_max_ms = 60000\nmem_mib_default = 1024")).unwrap();
         let s = &set.clients["assistant"];
-        assert_eq!((s.timeout_max_ms, s.extend_max_ms, s.mem_mib_default), (900_000, 60_000, 1024));
+        assert_eq!((s.timeout_max_ms, s.extend_max_ms, s.mem_mib_default), (Some(900_000), 60_000, 1024));
     }
 
     #[test]

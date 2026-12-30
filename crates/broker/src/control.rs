@@ -19,6 +19,7 @@ use crate::error::BrokerError;
 use crate::profiles;
 use crate::rules;
 use crate::runner::RunnerError;
+use crate::sweep::Unsettled;
 use crate::{rfc3339, App, Db, Row};
 use axum::body::Body;
 use axum::extract::State;
@@ -538,7 +539,15 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
     if !already_revoked(row) {
         app.db().revoked(row.id, true)?;
     }
-    let changed = audit_revoked(app, row);
+    // A resume whose answer was lost may have left a guest running with what the row held: it is
+    // stopped before this revoke is said to be made.
+    let changed = match stop_lost_boot(app, row).await? {
+        LostBoot::FailedBefore => {
+            app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_applied(row));
+            false
+        }
+        LostBoot::None => audit_revoked(app, row),
+    };
     // The names it cleared from the row, as a running sandbox's revoke names what it took.
     Ok(with_own_removed(
         json!({
@@ -547,6 +556,51 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
         }),
         &prev_own,
     ))
+}
+
+/// What a stopped sandbox's revoke has to record, once no guest of a lost boot runs.
+enum LostBoot {
+    /// The revoke alone.
+    None,
+    /// That an earlier revoke, which could not stop that guest, is applied now.
+    FailedBefore,
+}
+
+/// The guest a boot with no known answer may have left running under this row is stopped. One
+/// that can't be is the revoke's failure (HS-294): the row is closed already, the audit says what
+/// the guest may still hold, and the boot's mark stays, so each sweep tries the stop again.
+async fn stop_lost_boot(app: &Arc<App>, row: &Row) -> Result<LostBoot, BrokerError> {
+    if row.boot_asked_ms.is_none() {
+        return Ok(LostBoot::None);
+    }
+    let failed_before = match row.session_id.as_deref() {
+        Some(sid) => app.db().revoke_failure_open(&row.client, &row.name, sid)?.is_some(),
+        None => false,
+    };
+    match crate::sweep::settle_boot_asked(app, row).await {
+        Ok(()) => {}
+        // The row says already that its runner has no such guest, and so does the answer (`gone`).
+        // No stop was made, so an earlier failure is not recorded as applied.
+        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" && row.status == "gone" => return Ok(LostBoot::None),
+        // Found out now: the row goes `gone`, closed, and the call says that no stop was made, as a
+        // running sandbox's does. A runner set up anew may not be the one that booted the guest.
+        Err(Unsettled::Runner(RunnerError::Refused { code, .. })) if code == "not_found" => {
+            app.mark_gone(row);
+            audit_revoked(app, row);
+            return Err(BrokerError::upstream(format!(
+                "{} is revoked, but its runner has no guest for it: one its last resume may have left running was not stopped",
+                row.name
+            )));
+        }
+        Err(Unsettled::Busy | Unsettled::Runner(_) | Unsettled::Db) => {
+            app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(app, row));
+            return Err(BrokerError::upstream(format!(
+                "{} is revoked, but a guest its last resume may have left running could not be stopped; the sweep tries again",
+                row.name
+            )));
+        }
+    }
+    Ok(if failed_before { LostBoot::FailedBefore } else { LostBoot::None })
 }
 
 /// The row was revoked already and holds nothing a revoke would take.

@@ -271,3 +271,97 @@ async fn a_failed_revoke_is_not_applied_to_the_session_after_a_stop_and_a_resume
     assert_eq!(by_control(&h, &name), rows, "a revoke recorded as the resumed session's");
     assert_eq!(h.reqs_to("PUT", "/grants").len(), calls, "a revoke applied to the resumed session");
 }
+
+/// A stopped sandbox whose resume booted its guest and lost the answer.
+async fn lost_resume(h: &H) -> String {
+    let name = granted(h).await;
+    assert_eq!(h.stop("assistant", &name).await.status, 200);
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await.status, 502);
+    assert_eq!((h.status_of(&name).as_str(), h.on_runner(&name).0.as_str()), ("stopped", "running"));
+    name
+}
+
+fn closed(h: &H, name: &str) -> bool {
+    h.sql::<bool>(&format!("SELECT revoked = 1 AND profile = 'deny-all' AND grants = '[]' FROM sandboxes WHERE name = '{name}'"))
+}
+
+/// A revoke also stops a sandbox left running by a lost resume, before it answers.
+#[tokio::test]
+async fn a_revoke_after_a_lost_resume_stops_the_guest_it_left_running() {
+    let h = started().await;
+    let name = lost_resume(&h).await;
+    let r = revoke(&h, &name).await;
+    assert_eq!((r.status, r.json()["changed"].as_bool()), (200, Some(true)), "{}", r.json());
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    assert!(closed(&h, &name));
+    let kinds: Vec<_> = by_control(&h, &name).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(kinds, ["profile", "grants"]);
+    let stops = h.reqs_to("POST", "/stop").len();
+    assert_eq!(revoke(&h, &name).await.json()["changed"], false);
+    assert_eq!(h.reqs_to("POST", "/stop").len(), stops, "nothing is left to stop");
+}
+
+/// While that guest can't be stopped the revoke fails and says so, with the row closed. Asked
+/// again it is applied, and recorded once.
+#[tokio::test]
+async fn a_revoke_that_cannot_stop_a_lost_resume_s_guest_fails_and_is_applied_when_asked_again() {
+    let h = started().await;
+    let name = lost_resume(&h).await;
+    let sid = session(&h, &name);
+    refuse_all(&h);
+    let r = revoke(&h, &name).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(h.on_runner(&name).0, "running");
+    assert!(closed(&h, &name));
+    assert_eq!(by_control(&h, &name), [failed(&sid)]);
+    assert_eq!(revoke(&h, &name).await.status, 200);
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    assert_eq!(by_control(&h, &name), [failed(&sid), applied(&sid)]);
+}
+
+/// Not asked again, the sweep stops it.
+#[tokio::test]
+async fn the_sweep_stops_a_lost_resume_s_guest_a_revoke_could_not() {
+    let h = started().await;
+    let name = lost_resume(&h).await;
+    refuse_all(&h);
+    assert_eq!(revoke(&h, &name).await.status, 502);
+    h.sweep(0).await;
+    assert_eq!(h.on_runner(&name).0, "stopped");
+    assert!(closed(&h, &name));
+}
+
+/// The runner has no such guest: the row is closed and `gone`, and the call says that nothing was
+/// stopped, as a running sandbox's does. Asked again, the answer says `gone`.
+#[tokio::test]
+async fn a_revoke_after_a_lost_resume_says_when_the_runner_has_no_such_guest() {
+    let h = started().await;
+    let name = lost_resume(&h).await;
+    let id = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.remove(&id);
+    let r = revoke(&h, &name).await;
+    assert_eq!((r.status, r.code().as_str()), (502, "broker_upstream"));
+    assert_eq!(h.status_of(&name), "gone");
+    assert!(closed(&h, &name));
+    let kinds: Vec<_> = by_control(&h, &name).into_iter().map(|(k, d)| (k, d["reason"].clone())).collect();
+    assert_eq!(kinds, [("profile".into(), Value::Null), ("grants".into(), Value::Null)], "closed, not failed");
+    let r = revoke(&h, &name).await;
+    assert_eq!((r.status, r.json()["status"].as_str(), r.json()["changed"].as_bool()), (200, Some("gone"), Some(false)));
+}
+
+/// A failed revoke whose guest the runner then no longer has is never recorded as applied: no stop
+/// was made.
+#[tokio::test]
+async fn a_failed_revoke_after_a_lost_resume_is_not_recorded_as_applied_when_the_guest_is_gone() {
+    let h = started().await;
+    let name = lost_resume(&h).await;
+    let sid = session(&h, &name);
+    refuse_all(&h);
+    assert_eq!(revoke(&h, &name).await.status, 502);
+    let id = h.vm_id(&name);
+    h.fake.lock().unwrap().vms.remove(&id);
+    assert_eq!(revoke(&h, &name).await.status, 502);
+    assert_eq!((revoke(&h, &name).await.status, h.status_of(&name).as_str()), (200, "gone"));
+    assert_eq!(by_control(&h, &name), [failed(&sid)]);
+}

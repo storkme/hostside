@@ -37,8 +37,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -677,21 +676,18 @@ impl Registry {
 
 // ---------------------------------------------------------------- the files, through descriptors
 
-/// `/work/.sb/cmd`: the agent's directory of commands, opened through
-/// `/work`'s descriptor, under no symlink. Made when `make` and not there.
+/// `/work/.sb/cmd`: the agent's directory of commands, opened through the
+/// descriptor of `.sb` ([`files::sb_dir`]), under no symlink. Made when
+/// `make` and not there.
 pub fn open_cmd_dir(make: bool) -> io::Result<OwnedFd> {
-    let work = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/work")?;
-    let work = OwnedFd::from(work);
+    let sb = files::sb_dir()?;
     loop {
-        match open_beneath(work.as_raw_fd(), c".sb/cmd", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
+        match open_beneath(sb.as_raw_fd(), c"cmd", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
             Ok(fd) => return Ok(fd),
             Err(e) if e.kind() == io::ErrorKind::NotFound && make => {
-                let rc = unsafe { libc::mkdirat(work.as_raw_fd(), c".sb/cmd".as_ptr(), 0o700) };
-                if rc < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(e);
-                    }
+                match rustix::fs::mkdirat(&sb, c"cmd", rustix::fs::Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
             Err(e) => return Err(e),
@@ -1467,19 +1463,16 @@ pub fn daemon() -> Option<Arc<Cmd>> {
     DAEMON.get().cloned()
 }
 
-/// `.sb/daemon`: the daemon's directory beside the commands', through `/work`'s
-/// descriptor and under no symlink; made when it is not there.
-fn open_daemon_dir(work: RawFd) -> io::Result<OwnedFd> {
+/// `.sb/daemon`: the daemon's directory beside the commands', through the
+/// descriptor of `.sb` and under no symlink; made when it is not there.
+fn open_daemon_dir(sb: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     loop {
-        match open_beneath(work, c".sb/daemon", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
+        match open_beneath(sb.as_raw_fd(), c"daemon", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
             Ok(fd) => return Ok(fd),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let rc = unsafe { libc::mkdirat(work, c".sb/daemon".as_ptr(), 0o700) };
-                if rc < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(e);
-                    }
+                match rustix::fs::mkdirat(sb, c"daemon", rustix::fs::Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
             Err(e) => return Err(e),
@@ -1500,16 +1493,15 @@ pub(crate) struct DaemonPipes {
 /// before it is opened. Its two readers and its one writer are started, and the
 /// pipes' writing ends are for the fork.
 pub(crate) fn daemon_log() -> io::Result<DaemonPipes> {
-    let work = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/work")?;
-    let work = OwnedFd::from(work);
-    let (pipes, cmd) = daemon_log_under(work.as_raw_fd())?;
+    let sb = files::sb_dir()?;
+    let (pipes, cmd) = daemon_log_under(sb.as_fd())?;
     let _ = DAEMON.set(cmd);
     Ok(pipes)
 }
 
-/// [`daemon_log`] under a workspace's directory descriptor.
-fn daemon_log_under(work: RawFd) -> io::Result<(DaemonPipes, Arc<Cmd>)> {
-    let dir = open_daemon_dir(work)?;
+/// [`daemon_log`] under the descriptor of the agent's directory.
+fn daemon_log_under(sb: BorrowedFd<'_>) -> io::Result<(DaemonPipes, Arc<Cmd>)> {
+    let dir = open_daemon_dir(sb)?;
     match rustix::fs::unlinkat(&dir, LOG, rustix::fs::AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => {}
         Err(e) => return Err(e.into()),
@@ -1735,6 +1727,7 @@ fn close(fd: RawFd) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::OpenOptionsExt;
     use super::*;
     use crate::cmdlog::{header, Next};
     use hostside_proto::frame::Found;
@@ -1792,8 +1785,10 @@ mod tests {
         std::fs::create_dir_all(path.join(".sb/daemon")).unwrap();
         let daemon_dir = File::open(path.join(".sb/daemon")).unwrap();
         rustix::fs::mkfifoat(&daemon_dir, "log", rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
+        drop(work);
+        let sb = File::open(path.join(".sb")).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(daemon_log_under(work.as_raw_fd())); });
+        std::thread::spawn(move || { let _ = tx.send(daemon_log_under(sb.as_fd())); });
         let (pipes, _cmd) = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("daemon log open blocked").unwrap();
         assert!(std::fs::metadata(path.join(".sb/daemon/log")).unwrap().is_file());
         drop(pipes);
@@ -3099,9 +3094,11 @@ mod tests {
     fn the_log_is_fresh_at_each_start() {
         let (path, work) = scratch();
         std::fs::create_dir(path.join(".sb")).unwrap();
+        drop(work);
+        let sb = File::open(path.join(".sb")).unwrap();
         let mut seen = Vec::new();
         for text in ["first", "second"] {
-            let (pipes, cmd) = daemon_log_under(work.as_raw_fd()).unwrap();
+            let (pipes, cmd) = daemon_log_under(sb.as_fd()).unwrap();
             // The log is empty as it is opened, whatever the last boot left.
             seen.push(std::fs::metadata(path.join(".sb/daemon/log")).unwrap().len());
             let DaemonPipes { out_w, err_w, ended } = pipes;

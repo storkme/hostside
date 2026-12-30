@@ -7,6 +7,8 @@
 pub mod bundle_apply;
 pub mod bundle_entry;
 #[cfg(target_os = "linux")]
+pub mod bundle_ns;
+#[cfg(target_os = "linux")]
 pub mod bundle_pack;
 pub mod bundle_pax;
 pub mod bundle_read;

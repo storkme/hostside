@@ -330,6 +330,12 @@ def raw_stream_upgrade(sock_path, name, query):
     return s, code, head.decode("latin1"), rest
 
 
+def real_sb(script):
+    """A root command's script that sees the agent's real /work/.sb: in a mount namespace of its
+    own, where the cover the boot put over that name is unmounted, as hostside-bundle does."""
+    return "unshare -m sh -c " + shlex.quote("umount /work/.sb && " + script)
+
+
 def safe_delete(sock_path, name):
     try:
         call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
@@ -893,6 +899,51 @@ def smoke_console_across_resume(sock_path):
             st == 200 and len(marks) == 2 and 0 <= panic < marks[1] < second_boot and last == {"cut": False},
             f"HTTP {st} last={last} boot_lines_at={marks} panic_at={panic} second_agent_at={second_boot}",
         )
+    finally:
+        if name:
+            safe_delete(sock_path, name)
+
+
+def smoke_recursive_chmod_of_work(sock_path):
+    """Phase 1j: root's chmod -R and chown -R over /work, and chmod -R over /run, meet the cover of /work/.sb, and what root
+    installed outside /work lasts; the sandbox user has no way to the real directory."""
+    print(f"\n=== Phase 1j: a recursive chmod and chown of /work and /run keep the root's changes ({sock_path}) ===", flush=True)
+    name = None
+    try:
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", {"task": "kvm-chmod", "vcpus": 1, "timeout_ms": 300000, "persistent": True})
+        if not check("create a persistent sandbox", st == 201 and isinstance(sb, dict), f"HTTP {st} {sb}"):
+            return
+        name = sb["name"]
+        st, out, err, last = run_cmd(sock_path, name, "echo installed > /usr/local/share/hs-chmod-marker && cat /usr/local/share/hs-chmod-marker", sudo=True)
+        check("root installs a file outside /work", st == 200 and out == "installed", f"HTTP {st} out={out!r} err={err!r} {last}")
+        st, out, err, last = run_cmd(sock_path, name, "chmod -R a+rwX /work; echo chmod=$?; chown -R 1000:1000 /work; echo chown=$?", sudo=True)
+        check("chmod -R a+rwX /work and chown -R 1000:1000 /work, as root, both succeed", st == 200 and out.split() == ["chmod=0", "chown=0"], f"HTTP {st} out={out!r} err={err!r}")
+        sound = real_sb("stat -c '%u %a' /work/.sb /work/.sb/root/upper") + "; ls -A /work/.sb | wc -l"
+        st, out, err, _ = run_cmd(sock_path, name, sound, sudo=True)
+        check("the agent's real directory and the overlay's upper are as they were, and /work/.sb shows an empty cover", st == 200 and out.split() == ["0", "700", "0", "755", "0"], f"HTTP {st} out={out!r} err={err!r}")
+        st, out, err, _ = run_cmd(sock_path, name, "chmod -R a+rwX /run; echo chmod=$?", sudo=True)
+        st2, out2, err2, _ = run_cmd(sock_path, name, sound, sudo=True)
+        check("chmod -R a+rwX /run, as root, reaches nothing of the agent's directory", st2 == 200 and out2.split() == ["0", "700", "0", "755", "0"], f"/run: {out!r} {err[-200:]!r}; after: HTTP {st2} out={out2!r} err={err2!r}")
+
+        # The sandbox user, after all that: the cover alone, and no way under it.
+        st, out, err, _ = run_cmd(sock_path, name, "ls -A /work/.sb | wc -l; unshare -Urm umount /work/.sb 2>/dev/null && echo UNCOVERED; ls /proc/1/fd >/dev/null 2>&1 && echo PROC-FD; true")
+        check("the sandbox user sees an empty .sb, cannot take the cover off in a namespace of its own, nor reach the agent's descriptors", st == 200 and out.split() == ["0"], f"HTTP {st} out={out!r} err={err!r}")
+
+        st, _ = call(sock_path, "POST", f"/v1/sandboxes/{name}/stop")
+        check("stop it", st == 200, f"HTTP {st}")
+        st, sb = call(sock_path, "POST", f"/v1/sandboxes/{name}/resume", {})
+        check("resume it", st == 200 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb}")
+        st, text, _ = console_of(sock_path, name)
+        check("the boot removed nothing", st == 200 and "not the agent's; removed" not in text and ".sb covered" in text, f"HTTP {st} bytes={len(text)}")
+        st, out, err, _ = run_cmd(sock_path, name, "cat /usr/local/share/hs-chmod-marker")
+        check("the file root installed outside /work is there", st == 200 and out == "installed", f"HTTP {st} out={out!r} err={err!r}")
+
+        # The upload is staged in the real .sb and renamed into /work: one mount, or EXDEV.
+        _, targz = git_archive_targz()
+        st, body = put_files(sock_path, name, targz)
+        check("an upload works after it", st == 204, f"HTTP {st} {body}")
+        st, got = call(sock_path, "GET", f"/v1/sandboxes/{name}/files?path=/work/sandbox/README")
+        check("and its download", st == 200 and got == b"from git archive\n", f"HTTP {st} {got!r}")
     finally:
         if name:
             safe_delete(sock_path, name)
@@ -1593,7 +1644,7 @@ def smoke_daemon_log(sock_path):
         check("daemon is not in the command list", st == 200 and isinstance(lst, dict) and all(c.get("id") != "daemon" for c in lst.get("commands", [])), f"HTTP {st} {lst}")
 
         # The log is the agent's, under .sb: root's 0600; the sandbox user cannot read it.
-        st, out, err, _ = run_cmd(sock_path, name, "stat -c '%U %a' /work/.sb/daemon/log", sudo=True)
+        st, out, err, _ = run_cmd(sock_path, name, real_sb("stat -c '%U %a' /work/.sb/daemon/log"), sudo=True)
         check("the log on the workspace is root's, mode 600", st == 200 and out == "root 600", f"out={out!r} err={err!r}")
         st, out, err, _ = run_cmd(sock_path, name, "cat /work/.sb/daemon/log >/dev/null 2>&1 && echo READABLE || echo DENIED")
         check("the sandbox user cannot read it", st == 200 and out.endswith("DENIED"), f"out={out!r} err={err!r}")
@@ -6224,9 +6275,9 @@ def smoke_environments(sock_path, image_sha256):
         check("the id of a command the build sandbox ran is broker_not_found in the new sandbox", st == 404 and err_code(body) == "broker_not_found", f"HTTP {st} {body}")
         st, out_a, body = command_log(sock_path, B1, cid_a)
         check("and so are its logs", st == 404 and err_code(body) == "broker_not_found" and "build-log-marker-A" not in out_a, f"HTTP {st} {body}")
-        code, out, err = guest(sock_path, B1, "ls /work/.sb/cmd", sudo=True)
+        code, out, err = guest(sock_path, B1, real_sb("ls /work/.sb/cmd"), sudo=True)
         check("the build's logs are on the disk: every command of the build has its directory", code == 0 and all(i in out.split() for i in ids_a), f"code={code} ids={ids_a} out={out!r} err={err!r}")
-        code, out, err = guest(sock_path, B1, "stat -c '%u %a' /work/.sb/cmd", sudo=True)
+        code, out, err = guest(sock_path, B1, real_sb("stat -c '%u %a' /work/.sb/cmd"), sudo=True)
         check("and they are root's (owner 0, mode 700)", code == 0 and out == "0 700", f"code={code} out={out!r} err={err!r}")
         code, out, err = guest(sock_path, B1, "ls /work/.sb/cmd")
         check("and the sandbox's own user cannot read them", code is not None and code != 0, f"code={code} out={out!r} err={err!r}")
@@ -7365,7 +7416,7 @@ def smoke_export_import(sock_path, hostside_bin):
             rc, after, err = hs("run", new[0], "--", "sudo", "python3", "-c", MOVE_LIST)
             # Catches: an owner, mode, xattr, whiteout, hard link, hole or date lost on the way.
             check("every file of it is as it was: type, mode, owner, content, xattrs, links, date", rc == 0 and after == before, f"before={before.strip()} after={after.strip()} {err[-200:]}")
-            rc, out, _ = hs("run", new[0], "--", "sudo", "sh", "-c", "ls -A /work/.cargo/registry | wc -l; stat -c %b /work/sandbox/p/sparse; ls /work/.sb")
+            rc, out, _ = hs("run", new[0], "--", "sudo", "sh", "-c", real_sb("ls -A /work/.cargo/registry | wc -l; stat -c %b /work/sandbox/p/sparse; ls /work/.sb"))
             got = out.split()
             check("the cache is empty, the sparse file still sparse, and the staged import gone",
                   rc == 0 and got[0] == "0" and int(got[1]) < 1000 and "imported" in got[2:] and "import" not in got[2:], out)
@@ -7622,6 +7673,7 @@ def main():
     smoke_peak_memory(args.sock)
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)
+    smoke_recursive_chmod_of_work(args.sock)
     if args.disk_proof_runner_config:
         smoke_disk_limits(args.sock, args.own_broker_state, args.disk_proof_runner_config, args.disk_proof_runner_sock)
     smoke_network_counts(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)

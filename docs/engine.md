@@ -169,9 +169,11 @@ As PID 1, with no systemd, in order (each step timed on the console):
      sandbox user makes its entries there and renames none but its own,
      so `/work/.sb`, the agent's directory (root's `0700`: the staging of
      uploads and the overlay's upper), can never be moved aside for a
-     symlink. A `.sb` that is not a directory of root's is removed and
-     made again. (A user who owns `/work` could
-     put a symlink where an upload is staged.)
+     symlink. A `.sb` that is not a directory of root's in mode `0700` is
+     removed and made again, and the console says so (`workspace: .sb is
+     not the agent's; removed and made again`). (A user who owns `/work`
+     could put a symlink where an upload is staged.) A command of root's
+     that walks `/work` does not reach it: step 7 covers it.
    The outcome is `work: rw | ro | none` and is in every `ready` and `pong`.
 4. **An import** (`crates/agent/src/bundle_apply.rs`), when a workspace is
    mounted, before the root overlay mounts (changing an overlay's upper
@@ -211,9 +213,48 @@ As PID 1, with no systemd, in order (each step timed on the console):
    `hostside.cache_keep_mib` is there (*A kept file cache*). When `hostside.bundle` is set,
    its device is mounted read-only at `/opt/bundle`, first as ext4 and then
    as squashfs if ext4 fails.
-7. The bridge, the capability listener, the reaper, the optional boot daemon,
-   then the listener; the accept loop for the life of the guest. The
-   capability listener is `/run/hostside/cap.sock`, mode 0600, owned by uid 1000,
+7. The bridge, the capability listener, **the cover of `.sb`**, the reaper,
+   the optional boot daemon, then the listener; the accept loop for the life
+   of the guest. The cover is made on a workspace mounted `rw` alone, before
+   any command runs (`crates/agent/src/init.rs`, `cover_sb`):
+   - `.sb` is opened beneath `/work`'s own mount, and the agent keeps that
+     descriptor: its uploads' staging, its command records and the daemon's
+     log go through it, never through the name (where a path is needed, by
+     `/proc/self/fd/N`, which is checked first to lead to that very
+     directory). A path through it is on `/work`'s mount, so the staged
+     upload's rename into `/work` is on one mount (a rename from another
+     mount of the same disk is `EXDEV`);
+   - `/work/.sb` is covered with an empty tmpfs of its own, root's `0700`,
+     64 KiB and 64 inodes, writable: `chmod -R` or `chown -R` over `/work`
+     (or `/`) changes the cover and succeeds; `rm -rf /work/.sb` empties it
+     and fails on the mount (`EBUSY`, exit 1), destroying nothing; `find`,
+     `tar` or `rsync` of `/work` find an empty `.sb`. The cover is not on
+     the disk, and an export never enters `.sb`. The sandbox user cannot
+     unmount it, in a namespace of its own either (a mount it inherits there
+     is locked);
+   - `imported`, the record of an import, is copied into the cover when the
+     real `.sb` has one of at most 16 KiB, root's `0600`, so that the CLI's
+     check after an import (`cat /work/.sb/imported`, *Import* in
+     [cli.md](cli.md)) reads it by its name. A larger one is not copied
+     (the console says so), and that check then fails: the import is undone.
+
+   No `/proc`, a `/proc/self/fd` path that does not lead to `.sb`, or a
+   cover that cannot be mounted: the console says so, nothing is covered,
+   and the agent uses `/work/.sb` by its name, as before the cover. A root
+   command can still unmount the cover, and then reach the real `.sb` by
+   its name.
+
+   What root runs that needs the real `.sb` takes the cover off for itself
+   alone. `hostside-bundle` (the helper of an export and an import), when a
+   path it is given is under `/work/.sb`, first enters a mount namespace of
+   its own (`unshare(CLONE_NEWNS)`), makes every mount in it private, and
+   unmounts `/work/.sb` there: a `/work/.sb` that is no mount point (an
+   older guest, or one the boot did not cover) is left as it is, and any
+   other failure ends the helper with the reason. The rest of the guest
+   keeps the cover. A root command of one's own does the same with
+   `unshare -m sh -c 'umount /work/.sb && ...'`.
+
+   The capability listener is `/run/hostside/cap.sock`, mode 0600, owned by uid 1000,
    and relays framed tunnels to host CID `hostside.cid`, vsock port 1081. The mode
    is not a wall: every process in the guest can use the guest's grants
    (proposal 0004, P-15). The boot daemon is launched once as uid 1000, with
@@ -333,7 +374,7 @@ close). The host's first frame says what the connection is for.
 | `0x25` | `halt` | host → agent | `{}` | `halting`, then the guest ends |
 | `0x26` | `halting` | agent → host | `{"mem_peak_bytes":n}` | the most memory the guest needed at once since the boot: `MemTotal` less `MemAvailable`, so without the page cache it could have dropped, looked at once a second (a need shorter than that can be missed), and all of `MemTotal` once the kernel has killed a process for want of memory; absent if it was never read, and from an older agent |
 | `0x27` | `ok` | agent → host | `{"files":n,"bytes":n}` | an upload's, `connect`'s, or cmd control's answer |
-| `0x28` | `connect` | host → agent | `{"unix":"/run/..."}` or `{"tcp_port":n}` | `ok {}`, then the connection switches one-way to the framed tunnel (`0x00`/`0x01`/`0x02`); or `error` (`refused` for disallowed targets, `io_error` on dial failure). Unix targets must be absolute printable paths under `/run/` or `/work/`, with no empty or `.` components, no `..`, and no `sb` or `.sb` first component; they are opened with `openat2` beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0, the bridge port and 18787 (the capability relay) are refused; connect timeout is 5 s. |
+| `0x28` | `connect` | host → agent | `{"unix":"/run/..."}` or `{"tcp_port":n}` | `ok {}`, then the connection switches one-way to the framed tunnel (`0x00`/`0x01`/`0x02`); or `error` (`refused` for disallowed targets, `io_error` on dial failure). Unix targets must be absolute printable paths under `/run/` or `/work/`, with no empty or `.` components, no `..`, and not under `/run/hostside` (the agent's, holding its capability socket) or `/work/.sb`; they are opened with `openat2` beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0, the bridge port and 18787 (the capability relay) are refused; connect timeout is 5 s. |
 | `0x30` | `data` | both | bytes | a tar or a file, in frames of ≤ 64 KiB |
 | `0x31` | `end` | both | `{}` | the last `data` of a stream |
 | `0x40` | `error` | agent → host | `{"code":"…","message":"…"}` | **the last frame** of a failed operation |
@@ -432,7 +473,8 @@ as its `base`, from the runner's answer to its seal (SPEC.md,
 The whole tar is at most **1 GiB** (`PUT_MAX`), compressed and expanded
 alike (a gzip stream is capped as it expands: a bomb is `too_large`, not
 spent); over it is `too_large` and nothing is kept. The tar is staged on
-the workspace (`/work/.sb/stage/`, root's alone), created exclusively through
+the workspace (`.sb/stage/`, root's alone, through the descriptor of `.sb` the
+agent holds from boot), created exclusively through
 the opened staging directory without following links and read through its open
 file descriptor, never in memory, and
 **judged whole before a byte is written**:
@@ -577,8 +619,9 @@ Everything that can fail is done before the fork (the directory, the pipes,
 the three threads of the command), and a fault there is `io_error` or
 `spawn` and leaves nothing: the id stays free, no directory is kept.
 
-**What is kept** is under `/work/.sb/cmd/<id>/`, all root's, reached only
-through directory descriptors: `/work`'s, then `.sb/cmd` by `openat2`
+**What is kept** is under `.sb/cmd/<id>/`, all root's, reached only
+through directory descriptors: the one of `.sb` the agent holds from boot
+(step 7 of the boot), then `cmd` by `openat2`
 (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, as an upload's destination is),
 then the command's directory and its files by name under it. A symlink is
 never walked, and the sandbox user cannot enter `.sb` (root's `0700`) to
@@ -737,7 +780,7 @@ forgets it. What it prints is kept:
 
 | | |
 |---|---|
-| where | `/work/.sb/daemon/log`, root's, `0600`, under `.sb` which the sandbox user cannot enter |
+| where | `/work/.sb/daemon/log` (under the cover: step 7 of *The boot*), root's, `0600`, under `.sb` which the sandbox user cannot enter |
 | framing | a detached command's log, record for record (`cmdlog.rs`): `u8 stream \| u32_be length \| bytes`, one writer for the two pipes, so records never interleave |
 | cap | **16 MiB** of output, stdout and stderr together, as a command's (`LOG_MAX`); the record that reaches it is cut to fit |
 | fresh | the log is **truncated each time the daemon starts**, which is each boot: it holds this boot's output, never an earlier one's |

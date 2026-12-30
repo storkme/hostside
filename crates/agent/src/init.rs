@@ -21,8 +21,9 @@
 //! 5. The pseudo-filesystems mounted in the new root; `lo` brought up (the
 //!    bridge's address is on it); the hostname set; `/tmp` left on the
 //!    overlay, so it lasts and is bounded by the workspace's size.
-//! 6. The bridge, then the listener; the accept loop, for the life of the
-//!    guest. A fault before it is a boot that failed: the agent says so and
+//! 6. The bridge; on a workspace mounted read-write, `/work/.sb` held by the
+//!    agent and covered with an empty tmpfs ([`cover_sb`]); then the listener; the accept loop, for the life
+//!    of the guest. A fault before it is a boot that failed: the agent says so and
 //!    ends the guest, which the runner sees as the VM's exit.
 
 use std::fs::File;
@@ -206,6 +207,12 @@ pub fn boot() -> ! {
         },
         None => None,
     };
+    // Before any command runs: the real `.sb` held, and covered at /work/.sb.
+    if work == Work::Rw {
+        if let Some(sb) = cover_sb(Path::new("/work")) {
+            crate::files::hold_sb(sb);
+        }
+    }
     exec::start_reaper();
     if let Some(path) = &cfg.daemon_entrypoint {
         let bridge_url = cfg.bridge.map(|a| a.to_string());
@@ -328,7 +335,8 @@ fn workspace(dev: &str, new_workspace: bool) -> (Work, bool) {
 /// stays the agent's (a user who could rename it aside would put a symlink
 /// where an upload is staged: the review of 2026-11-29). `.sb` must be a
 /// directory of root's in mode 0700; anything else there (a symlink left
-/// by an older boot, before this rule) is removed.
+/// by an older boot, before this rule) is removed. A command that walks
+/// `/work` meets the cover the boot puts over `.sb` ([`cover_sb`]), not this.
 fn agent_dirs() {
     let _ = std::os::unix::fs::chown(WS_MOUNT, Some(0), Some(0));
     let _ = std::fs::set_permissions(WS_MOUNT, std::fs::Permissions::from_mode(0o1777));
@@ -349,6 +357,96 @@ fn agent_dirs() {
     // that one is 0755 like the base's (under .sb, which is the agent's alone).
     for d in ["/.sb/root/upper", "/.sb/root/work"] {
         mkdir(&format!("{WS_MOUNT}{d}"), 0o755);
+    }
+}
+
+/// The most `imported` the boot copies into the cover: the record of an
+/// import, which holds a sandbox's name and a time. A larger one is not
+/// copied, and the console says so.
+pub const IMPORTED_MAX: u64 = 16 * 1024;
+
+/// Keeps the agent's directory out of reach of a command that walks `/work`
+/// (`chmod -R`, `chown -R`, `rm -rf` as root), which would otherwise leave it
+/// in a mode the next boot does not trust, and the overlay of the root's
+/// changes thrown away with it. In this order:
+///
+/// 1. `.sb` opened beneath `work`'s own mount: the descriptor that comes
+///    back, and every path through it, is on that mount, so the agent's
+///    rename from its staging into `/work` is on one mount. The agent reaches
+///    it by `/proc/self/fd/N` where a path is needed, so that path must lead
+///    to that very directory (no `/proc`, and it does not).
+/// 2. `<work>/.sb` covered with an empty tmpfs of its own, root's `0700` and
+///    small, writable so a recursive command over it succeeds. What root runs
+///    that needs the real one (`hostside-bundle`) takes the cover off in a
+///    mount namespace of its own.
+/// 3. `imported`, the record of an import the CLI reads by its name after the
+///    boot that applied it, copied into the cover (root's `0600`, up to
+///    [`IMPORTED_MAX`]).
+///
+/// `None` when step 1 or 2 fails: it is logged, nothing is covered, and the
+/// agent goes on by the name `/work/.sb`, as before the cover.
+fn cover_sb(work: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(work)
+        .and_then(|w| crate::files::open_beneath(w.as_raw_fd(), c".sb", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0));
+    let sb = match opened {
+        Ok(fd) => fd,
+        Err(e) => {
+            log!("workspace: .sb will not open ({}); it is not covered", e.kind());
+            return None;
+        }
+    };
+    let held = std::fs::File::from(sb.try_clone().ok()?).metadata();
+    let by_proc = std::fs::metadata(format!("/proc/self/fd/{}", sb.as_raw_fd()));
+    match (held, by_proc) {
+        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()) => {}
+        _ => {
+            log!("workspace: .sb cannot be reached by /proc/self/fd; it is not covered");
+            return None;
+        }
+    }
+    let cover = work.join(".sb").to_string_lossy().into_owned();
+    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if let Err(e) = mount("none", &cover, "tmpfs", flags, "mode=0700,size=64k,nr_inodes=64") {
+        log!("workspace: .sb not covered ({}); it is used by its name", e.kind());
+        return None;
+    }
+    log!("workspace: .sb covered at {cover}");
+    copy_imported(&sb, &work.join(".sb/imported"));
+    Some(sb)
+}
+
+/// `imported` from the real `.sb` (`sb`) to `to` in the cover, root's `0600`,
+/// when there is one of at most [`IMPORTED_MAX`] bytes; a fault is logged.
+fn copy_imported(sb: &std::os::fd::OwnedFd, to: &Path) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut from = match crate::files::open_regular(sb.as_raw_fd(), c"imported") {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => return log!("workspace: .sb/imported not copied into the cover ({})", e.kind()),
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = Read::take(&mut from, IMPORTED_MAX + 1).read_to_end(&mut bytes) {
+        return log!("workspace: .sb/imported not copied into the cover ({})", e.kind());
+    }
+    if bytes.len() as u64 > IMPORTED_MAX {
+        return log!("workspace: .sb/imported is over {IMPORTED_MAX} bytes; not copied into the cover");
+    }
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(to)
+        .and_then(|mut f| f.write_all(&bytes));
+    if let Err(e) = written {
+        log!("workspace: .sb/imported not copied into the cover ({})", e.kind());
     }
 }
 
@@ -648,6 +746,101 @@ mod tests {
         assert!(!decide(1 << 30, 262_144, 4096), "a 1 GiB device and a 1 GiB filesystem: nothing to do");
         assert!(decide((1 << 30) + (64 << 20), 262_144, 4096), "64 MiB more device: resize");
         assert!(!decide((1 << 30) - 4096, 262_144, 4096), "a device a block short (never seen): nothing");
+    }
+
+    /// The cover, as root in a mount namespace of its own: a recursive
+    /// command over the workspace meets the cover and succeeds, the real
+    /// `.sb` keeps its mode and its files, and the agent's staging, through
+    /// the descriptor held from before the cover, renames into the workspace
+    /// (on one mount), where the same rename from another mount of that
+    /// directory is `EXDEV`. An import's record is copied into the cover,
+    /// root's `0600`; one over the bound is not.
+    #[test]
+    fn a_recursive_command_over_the_workspace_meets_the_cover() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::process::Command;
+        const ENV_KEY: &str = "HOSTSIDE_INIT_COVER_IN_UNSHARE";
+        if std::env::var_os(ENV_KEY).is_none() {
+            if !Command::new("unshare").args(["-Urm", "true"]).status().is_ok_and(|s| s.success()) {
+                eprintln!("unshare -Urm not permitted; skipping the cover's test");
+                return;
+            }
+            let out = Command::new("unshare")
+                .args(["-Urm", "--"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "init::tests::a_recursive_command_over_the_workspace_meets_the_cover", "--nocapture"])
+                .env(ENV_KEY, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "unshare child failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("hostside-agent-cover-{}", std::process::id()));
+        // A workspace as a mount of its own, as the disk is, with the agent's directory on it.
+        let workspace = |name: &str| {
+            let work = base.join(name);
+            std::fs::create_dir_all(&work).unwrap();
+            mount("none", work.to_str().unwrap(), "tmpfs", 0, "mode=1777").unwrap();
+            for d in [".sb", ".sb/stage", ".sb/root", ".sb/root/upper"] {
+                mkdir(work.join(d).to_str().unwrap(), 0o700);
+            }
+            std::fs::write(work.join(".sb/root/upper/installed"), b"kept").unwrap();
+            work
+        };
+        let work = workspace("work");
+        std::fs::create_dir(work.join("project")).unwrap();
+
+        let sb = cover_sb(&work).expect("the real .sb, held");
+        assert_eq!(std::fs::read_dir(work.join(".sb")).unwrap().count(), 0, "the cover is empty: no import, no record");
+        let real = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&sb));
+        let real = Path::new(&real);
+        assert_eq!(std::fs::read(real.join("root/upper/installed")).unwrap(), b"kept");
+
+        let sh = |script: &str| Command::new("sh").arg("-c").arg(script).arg("sh").arg(&work).status().unwrap();
+        assert!(sh(r#"chmod -R a+rwX "$1""#).success(), "chmod -R over the cover succeeds");
+        assert!(sh(r#"chown -R 0:0 "$1""#).success(), "chown -R over the cover succeeds");
+        assert_eq!(std::fs::metadata(real).unwrap().mode() & 0o7777, 0o700, "the real .sb keeps its mode");
+        assert_eq!(std::fs::metadata(real.join("root/upper")).unwrap().mode() & 0o7777, 0o700);
+        assert!(!sh(r#"rm -rf "$1/.sb""#).success(), "rm -rf meets the cover's mount: busy");
+        assert_eq!(std::fs::read(real.join("root/upper/installed")).unwrap(), b"kept", "and destroys nothing");
+
+        // The agent's staging, through the held descriptor's path, renames into the workspace.
+        crate::files::hold_sb(sb);
+        let open_dir = |p: &Path| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(p).unwrap();
+        let stage = crate::files::sb_path().join("stage");
+        std::fs::write(stage.join("up"), b"upload").unwrap();
+        let (stage_fd, dest) = (open_dir(&stage), open_dir(&work.join("project")));
+        let moved = rustix::fs::renameat(&stage_fd, "up", &dest, "up");
+        assert_eq!(moved, Ok(()), "staging through the held descriptor is on /work's mount");
+        assert_eq!(std::fs::read(work.join("project/up")).unwrap(), b"upload");
+        // Another mount of the same directory: the same rename from it is EXDEV.
+        let other = base.join("other");
+        std::fs::create_dir(&other).unwrap();
+        mount(stage.to_str().unwrap(), other.to_str().unwrap(), "", libc::MS_BIND, "").unwrap();
+        std::fs::write(other.join("up2"), b"upload").unwrap();
+        assert_eq!(rustix::fs::renameat(open_dir(&other), "up2", &dest, "up2"), Err(rustix::io::Errno::XDEV));
+
+        // An import's record is copied into the cover, root's 0600; one over the bound is not.
+        let imported = workspace("imported");
+        std::fs::write(imported.join(".sb/imported"), br#"{"sandbox":"old","exported_at":"2026-12-30T00:00:00Z"}"#).unwrap();
+        let _held = cover_sb(&imported).expect("covered");
+        let copy = std::fs::metadata(imported.join(".sb/imported")).unwrap();
+        assert_eq!((copy.mode() & 0o7777, copy.uid()), (0o600, 0));
+        assert_eq!(std::fs::read(imported.join(".sb/imported")).unwrap(), br#"{"sandbox":"old","exported_at":"2026-12-30T00:00:00Z"}"#);
+        assert_eq!(std::fs::read_dir(imported.join(".sb")).unwrap().count(), 1, "the record alone");
+        let large = workspace("large");
+        std::fs::write(large.join(".sb/imported"), vec![b'x'; IMPORTED_MAX as usize + 1]).unwrap();
+        let _held = cover_sb(&large).expect("covered");
+        assert!(!large.join(".sb/imported").exists(), "over the bound: not copied");
+
+        // No /proc: the agent could not reach the held directory by a path, so nothing is
+        // covered and nothing held, and the agent goes on by the name.
+        mount("none", "/proc", "tmpfs", 0, "").unwrap();
+        let bare = workspace("bare");
+        let held = cover_sb(&bare);
+        let _ = rustix::mount::unmount("/proc", rustix::mount::UnmountFlags::empty());
+        assert!(held.is_none(), "nothing held");
+        assert_eq!(std::fs::read(bare.join(".sb/root/upper/installed")).unwrap(), b"kept", "and nothing covered");
     }
 
     #[test]

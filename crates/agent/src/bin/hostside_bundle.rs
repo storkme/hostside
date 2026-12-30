@@ -3,6 +3,7 @@
 //! and `hostside import`; the bundle goes through a Unix socket the broker's stream reaches. How
 //! it is called is between it and the CLI, and may change with them.
 
+use hostside_agent::bundle_ns;
 use hostside_agent::bundle_pack::{self, Options};
 use hostside_agent::bundle_unpack;
 use rustix::fs::{Mode, OFlags, CWD};
@@ -65,6 +66,12 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
             (false, "--size") => size = Some(value.to_str().and_then(|v| v.parse().ok()).ok_or("--size is not a number")?),
             _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
+    }
+    // Before anything is opened: the cover of the agent's directory taken off, in a mount
+    // namespace of this process's own, when a path it was given is under it.
+    let given: Vec<&Path> = [&upper, &work, &into, &socket].into_iter().flatten().map(PathBuf::as_path).collect();
+    if bundle_ns::names(&given, Path::new(bundle_ns::SB)) {
+        bundle_ns::uncover(Path::new(bundle_ns::SB))?;
     }
     let socket = socket.ok_or("--socket is missing")?;
     let answer = if pack {

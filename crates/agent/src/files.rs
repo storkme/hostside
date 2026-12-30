@@ -16,8 +16,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use hostside_proto::frame;
 use hostside_proto::proto::{code, ty, FilesGet, FilesPut, Format};
@@ -27,9 +27,40 @@ use crate::state::{State, Work};
 use crate::tarput::{self, Refusal};
 use crate::vsock::Stream;
 
-/// Where the workspace is mounted, and the agent's own directory on it.
+/// Where the workspace is mounted.
 pub const WORK: &str = hostside_proto::proto::WORK;
-pub const STAGE_DIR: &str = "/work/.sb/stage";
+
+/// The agent's own directory, `/work/.sb`, as the boot opened it beneath
+/// `/work`'s own mount before covering that name with an empty tmpfs
+/// ([`crate::init`]): the agent's every use of `.sb` goes through it, never
+/// through the name. Unset when the workspace is not read-write.
+static SB: OnceLock<OwnedFd> = OnceLock::new();
+
+/// Keeps the descriptor of the real `.sb` for the life of the agent; once.
+pub(crate) fn hold_sb(fd: OwnedFd) {
+    let _ = SB.set(fd);
+}
+
+/// A descriptor of the agent's directory: a copy of the one held from boot,
+/// or, where the boot held none, `.sb` opened beneath `/work`, no symlink.
+pub(crate) fn sb_dir() -> io::Result<OwnedFd> {
+    if let Some(fd) = SB.get() {
+        return fd.try_clone();
+    }
+    let work = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(WORK)?;
+    open_beneath(work.as_raw_fd(), c".sb", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0)
+}
+
+/// A path to the agent's directory for what takes a path: the held
+/// descriptor's `/proc/self/fd/N`, which leads to that directory on `/work`'s
+/// own mount (so a rename from it into `/work` is on one mount), or
+/// `/work/.sb` where the boot held none.
+pub(crate) fn sb_path() -> PathBuf {
+    match SB.get() {
+        Some(fd) => PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())),
+        None => PathBuf::from("/work/.sb"),
+    }
+}
 /// The most tar the agent takes, whole: above the broker's own cap on an
 /// upload unpacked (512 MiB), so the broker's caps govern.
 pub const PUT_MAX: u64 = 1 << 30;
@@ -59,11 +90,11 @@ pub fn put(conn: &Arc<Conn>, reader: &mut Stream, req: FilesPut, state: &Arc<Sta
             return conn.refuse(code::TOO_LARGE, format!("the tar is {size} bytes; the most is {PUT_MAX}"));
         }
     }
-    let stage = Path::new(STAGE_DIR);
-    if let Err(e) = std::fs::create_dir_all(stage) {
+    let stage = sb_path().join("stage");
+    if let Err(e) = std::fs::create_dir_all(&stage) {
         return conn.refuse(code::IO_ERROR, format!("staging directory: {e}"));
     }
-    let sb = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open("/work/.sb") {
+    let sb = match sb_dir() {
         Ok(dir) => dir,
         Err(e) => return conn.refuse(code::IO_ERROR, format!("staging directory: {}", e.kind())),
     };

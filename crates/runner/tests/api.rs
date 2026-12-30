@@ -1557,7 +1557,9 @@ async fn a_start_of_a_disk_over_the_hosts_limit_says_both_numbers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_whose_deadline_passes_while_the_disk_is_made_makes_nothing() {
     let mut limits = Limits::default();
-    limits.halt_grace_secs = 1;
+    // The copy waits this long for the source; its deadline is well inside, and far enough off
+    // that a busy machine still gets the call to the runner before it.
+    limits.halt_grace_secs = 5;
     limits.halt_ack_secs = 1;
     let (dir, rt, fake, _server, sock) = setup("late", limits, None);
     let (status, _) = create(&sock, "src", now_ms() + 60_000);
@@ -1572,7 +1574,7 @@ async fn a_create_whose_deadline_passes_while_the_disk_is_made_makes_nothing() {
     let stop_sock = sock.clone();
     let stop = tokio::spawn(async move { http(&stop_sock, "POST", "/v1/vms/src/stop", None, &[]).0 });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let body = format!(r#"{{"id":"dst","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"src"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 300);
+    let body = format!(r#"{{"id":"dst","vcpus":1,"mem_mib":1024,"disk":{{"copy_of":"src"}},"names":[],"any_name":false,"deadline_ms":{}}}"#, now_ms() + 2_000);
     let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&body), &[]);
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!((status, json(&body)["error"]["code"].as_str().unwrap()), (400, "deadline_passed"), "{text}");

@@ -3431,16 +3431,26 @@ async fn a_list_waits_for_silent_guests_all_at_once() {
         h.create("assistant", json!({})).await;
     }
     h.fake.lock().unwrap().deaf_after_ready = true;
-    let began = std::time::Instant::now();
-    let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
-    let took = began.elapsed();
-    assert_eq!(r.status, 200, "{}", r.json());
-    let list = r.json()["sandboxes"].as_array().unwrap().clone();
-    assert_eq!(list.len(), 3);
-    assert!(list.iter().all(|s| s.get("work_free_bytes").is_none()), "a guest answered: {list:?}");
-    assert!(took >= std::time::Duration::from_millis(240), "the guests answered: {took:?}");
-    // Two seconds is one read of one sandbox: a list that waited as long would not be under it.
-    assert!(took < std::time::Duration::from_millis(1900), "silent guests held the list up: {took:?}");
+    // The quickest of three: a busy machine may hold one up for seconds, and a list that waited
+    // for each guest in turn, or as long as one read does, is slow every time.
+    let mut quickest = std::time::Duration::MAX;
+    let mut list = vec![];
+    for _ in 0..3 {
+        let began = std::time::Instant::now();
+        let r = h.call("assistant", "GET", "/v1/sandboxes", None).await;
+        let took = began.elapsed();
+        assert_eq!(r.status, 200, "{}", r.json());
+        list = r.json()["sandboxes"].as_array().unwrap().clone();
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|s| s.get("work_free_bytes").is_none()), "a guest answered: {list:?}");
+        assert!(took >= std::time::Duration::from_millis(240), "the guests answered: {took:?}");
+        quickest = quickest.min(took);
+        if quickest < std::time::Duration::from_millis(700) {
+            break;
+        }
+    }
+    // Three waits in turn are 750 ms, and one read of one sandbox is 2 s.
+    assert!(quickest < std::time::Duration::from_millis(700), "silent guests held the list up: {quickest:?}");
     let began = std::time::Instant::now();
     let r = h.call("assistant", "GET", &sb(list[0]["name"].as_str().unwrap(), ""), None).await;
     let took = began.elapsed();

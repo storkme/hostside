@@ -178,10 +178,10 @@ a guest that runs, its root can raise the level (<code>dmesg -n 7</code>).</p>
 reboots): a sandbox with a half-read configuration is not a sandbox.</p>
 <p>As PID 1, with no systemd, in order (each step timed on the console):</p>
 <ol>
-<li><code>/proc</code>, <code>/sys</code> mounted (read-only root or not: mounting writes nothing).</li>
-<li>The command line read.</li>
-<li><strong>The workspace</strong> (the check is the guest's, on the
-guest's kernel; the runner treats the disk as bytes):
+<li><p><code>/proc</code>, <code>/sys</code> mounted (read-only root or not: mounting writes nothing).</p></li>
+<li><p>The command line read.</p></li>
+<li><p><strong>The workspace</strong> (the check is the guest's, on the
+guest's kernel; the runner treats the disk as bytes):</p>
 <ul>
 <li>a disk with no ext magic at byte 1080 is <strong>blank</strong>: <code>mke2fs -t ext4</code>
 formats it; only when <code>hostside.new_workspace</code> is present does it pass
@@ -205,18 +205,19 @@ since the base root is read-only), moved to <code>/work</code> after the pivot.<
 sandbox user makes its entries there and renames none but its own,
 so <code>/work/.sb</code>, the agent's directory (root's <code>0700</code>: the staging of
 uploads and the overlay's upper), can never be moved aside for a
-symlink. A <code>.sb</code> that is not a directory of root's is removed and
-made again. (A user who owns <code>/work</code> could
-put a symlink where an upload is staged.)
+symlink. A <code>.sb</code> that is not a directory of root's in mode <code>0700</code> is
+removed and made again, and the console says so (<code>workspace: .sb is not the agent's; removed and made again</code>). (A user who owns <code>/work</code>
+could put a symlink where an upload is staged.) A command of root's
+that walks <code>/work</code> does not reach it: step 7 covers it.
 The outcome is <code>work: rw | ro | none</code> and is in every <code>ready</code> and <code>pong</code>.</li>
 </ul></li>
-<li><strong>An import</strong> (<code>crates/agent/src/bundle_apply.rs</code>), when a workspace is
+<li><p><strong>An import</strong> (<code>crates/agent/src/bundle_apply.rs</code>), when a workspace is
 mounted, before the root overlay mounts (changing an overlay's upper
 directory while mounted is undefined). With no <code>/work/.sb/import</code> it is
 one failed <code>openat</code> and nothing else (so a read-only workspace with no
 import boots as before). Otherwise every path is reached through directory
 descriptors with <code>O_NOFOLLOW</code>, crossing no mount, and a cut at any point
-resumes on the next boot:
+resumes on the next boot:</p>
 <ul>
 <li><code>import/</code> with no <code>.applied</code> marker is removed;</li>
 <li>with <code>.applied</code>: first <code>root/work</code> is emptied; if <code>import/root</code> is
@@ -231,14 +232,14 @@ entry in <code>import/work</code> replaces whatever sits at that name in <code>/
 Any error — or an import present on a read-only workspace — ends the
 guest, so it never runs on a half-applied root.</li>
 </ul></li>
-<li><strong>A writable root by overlayfs</strong>: lowerdir <code>/</code> (the
+<li><p><strong>A writable root by overlayfs</strong>: lowerdir <code>/</code> (the
 read-only base), upperdir and workdir on the workspace under
 <code>/work/.sb/root/{upper,work}</code> when it is <code>rw</code>, or on a 64 MiB tmpfs when
 it is <code>ro</code> or <code>none</code> (then what a command installs lasts the guest, not
 the workspace). The upper directory is <strong>0755</strong>, because the overlay's
 root takes its mode from it. Then <code>pivot_root</code>, and the old root is
-detached.</li>
-<li>In the new root: <code>/proc</code>, <code>/sys</code>, <code>/dev</code> (devtmpfs, with the links a
+detached.</p></li>
+<li><p>In the new root: <code>/proc</code>, <code>/sys</code>, <code>/dev</code> (devtmpfs, with the links a
 shell expects made in it: <code>/dev/fd</code>, <code>/dev/stdin</code>, <code>/dev/stdout</code>,
 <code>/dev/stderr</code>), <code>/dev/pts</code>,
 <code>/dev/shm</code>, <code>/dev/mqueue</code>, <code>/run</code> (tmpfs, 64 MiB); <code>/tmp</code> stays on the
@@ -249,15 +250,53 @@ every guest (<code>sethostname</code>; the image's <code>/etc/hosts</code> has t
 the kernel's <code>(none)</code>). No cgroupfs is mounted, unless
 <code>hostside.cache_keep_mib</code> is there (<em>A kept file cache</em>). When <code>hostside.bundle</code> is set,
 its device is mounted read-only at <code>/opt/bundle</code>, first as ext4 and then
-as squashfs if ext4 fails.</li>
-<li>The bridge, the capability listener, the reaper, the optional boot daemon,
-then the listener; the accept loop for the life of the guest. The
-capability listener is <code>/run/hostside/cap.sock</code>, mode 0600, owned by uid 1000,
+as squashfs if ext4 fails.</p></li>
+<li><p>The bridge, the capability listener, <strong>the cover of <code>.sb</code></strong>, the reaper,
+the optional boot daemon, then the listener; the accept loop for the life
+of the guest. The cover is made on a workspace mounted <code>rw</code> alone, before
+any command runs (<code>crates/agent/src/init.rs</code>, <code>cover_sb</code>):</p>
+<ul>
+<li><code>.sb</code> is opened beneath <code>/work</code>'s own mount, and the agent keeps that
+descriptor: its uploads' staging, its command records and the daemon's
+log go through it, never through the name (where a path is needed, by
+<code>/proc/self/fd/N</code>, which is checked first to lead to that very
+directory). A path through it is on <code>/work</code>'s mount, so the staged
+upload's rename into <code>/work</code> is on one mount (a rename from another
+mount of the same disk is <code>EXDEV</code>);</li>
+<li><code>/work/.sb</code> is covered with an empty tmpfs of its own, root's <code>0700</code>,
+64 KiB and 64 inodes, writable: <code>chmod -R</code> or <code>chown -R</code> over <code>/work</code>
+(or <code>/</code>) changes the cover and succeeds; <code>rm -rf /work/.sb</code> empties it
+and fails on the mount (<code>EBUSY</code>, exit 1), destroying nothing; <code>find</code>,
+<code>tar</code> or <code>rsync</code> of <code>/work</code> find an empty <code>.sb</code>. The cover is not on
+the disk, and an export never enters <code>.sb</code>. The sandbox user cannot
+unmount it, in a namespace of its own either (a mount it inherits there
+is locked);</li>
+<li><code>imported</code>, the record of an import, is copied into the cover when the
+real <code>.sb</code> has one of at most 16 KiB, root's <code>0600</code>, so that the CLI's
+check after an import (<code>cat /work/.sb/imported</code>, <em>Import</em> in
+<a href="cli.html">cli.md</a>) reads it by its name. A larger one is not copied
+(the console says so), and that check then fails: the import is undone.</li>
+</ul>
+<p>No <code>/proc</code>, a <code>/proc/self/fd</code> path that does not lead to <code>.sb</code>, or a
+cover that cannot be mounted: the console says so, nothing is covered,
+and the agent uses <code>/work/.sb</code> by its name, as before the cover. A root
+command can still unmount the cover, and then reach the real <code>.sb</code> by
+its name.</p>
+<p>What root runs that needs the real <code>.sb</code> takes the cover off for itself
+alone. <code>hostside-bundle</code> (the helper of an export and an import), when a
+path it is given is under <code>/work/.sb</code>, first enters a mount namespace of
+its own (<code>unshare(CLONE_NEWNS)</code>), makes every mount in it private, and
+unmounts <code>/work/.sb</code> there: a <code>/work/.sb</code> that is no mount point (an
+older guest, or one the boot did not cover) is left as it is, and any
+other failure ends the helper with the reason. The rest of the guest
+keeps the cover. A root command of one's own does the same with
+<code>unshare -m sh -c 'umount /work/.sb &amp;&amp; ...'</code>.</p>
+<p>The capability listener is <code>/run/hostside/cap.sock</code>, mode 0600, owned by uid 1000,
 and relays framed tunnels to host CID <code>hostside.cid</code>, vsock port 1081. The mode
 is not a wall: every process in the guest can use the guest's grants
 (proposal 0004, P-15). The boot daemon is launched once as uid 1000, with
 its stdin on <code>/dev/null</code> and its stdout and stderr kept in a log on the
-workspace (<em>The boot daemon</em>, below); it is not restarted if it exits.</li>
+workspace (<em>The boot daemon</em>, below); it is not restarted if it exits.</p></li>
 </ol>
 <p>A fault in 1 to 7 ends the guest (as above), which the runner sees as the
 VM's exit. The agent's exit is the kernel's panic (<code>panic=1</code>): a guest
@@ -333,7 +372,7 @@ reads an end of stream as a message.</p>
 <p>Every connection the agent accepts begins with a <code>ready</code> frame from it
 (which is how the runner knows the guest is up: connect, read <code>ready</code>,
 close). The host's first frame says what the connection is for.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>type</th><th>frame</th><th>way</th><th>body</th><th>then</th></tr></thead><tbody><tr><td><code>0x01</code></td><td><code>ready</code></td><td>agent → host</td><td><code>{"v":3,"agent":"hostside-agent","build":"a1b2c3d","work":"rw","boot_ms":n}</code></td><td>the first frame of every connection; <code>build</code> is the agent's build as <code>image/build.sh</code> stamped it (the source's short commit, <code>+dirty</code> on an unclean tree), absent when cargo built the agent without it</td></tr><tr><td><code>0x02</code></td><td><code>pong</code></td><td>agent → host</td><td><code>{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"mem_peak_bytes":n,"daemon_alive":bool}</code></td><td>answers <code>ping</code>; the two byte counts are the workspace's (<code>statvfs</code>), absent without one; <code>orphans</code> is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (<code>MemTotal</code> and <code>MemAvailable</code> of <code>/proc/meminfo</code>, in bytes), absent if it cannot be read; <code>mem_peak_bytes</code> is <code>halting</code>'s, so far; <code>daemon_alive</code> is present when <code>hostside.daemon</code> was configured</td></tr><tr><td><code>0x10</code></td><td><code>exec</code></td><td>host → agent</td><td><code>{"argv":["…"],"env":{},"cwd":"/work","uid":1000}</code>, and for a detached one <code>"id":"…"</code>, <code>"detach":true</code></td><td><code>started</code>, the streams, <code>exit</code></td></tr><tr><td><code>0x11</code></td><td><code>started</code></td><td>agent → host</td><td><code>{"pid":n}</code></td><td></td></tr><tr><td><code>0x12</code></td><td><code>stdout</code></td><td>agent → host</td><td>bytes</td><td></td></tr><tr><td><code>0x13</code></td><td><code>stderr</code></td><td>agent → host</td><td>bytes</td><td></td></tr><tr><td><code>0x14</code></td><td><code>stdin</code></td><td>host → agent</td><td>bytes</td><td>written to the command's stdin</td></tr><tr><td><code>0x15</code></td><td><code>stdin_eof</code></td><td>host → agent</td><td><code>{}</code></td><td>the command's stdin is closed: the end of input as a frame</td></tr><tr><td><code>0x16</code></td><td><code>exit</code></td><td>agent → host</td><td><code>{"code":0}</code> or <code>{"signal":"SIGKILL"}</code> or <code>{"error":"spawn","message":"…"}</code></td><td><strong>the last frame</strong>; the agent then closes</td></tr><tr><td><code>0x17</code></td><td><code>kill</code></td><td>host → agent</td><td><code>{"signal":"SIGTERM"}</code></td><td>the process group is signalled (<code>SIGKILL</code> by default); <code>exit</code> follows</td></tr><tr><td><code>0x18</code></td><td><code>attach</code></td><td>host → agent</td><td><code>{"id":"…","offset":n}</code> or <code>{"id":"…","tail":n}</code>; neither: from the first byte</td><td><code>attached</code>, then <code>stdout</code>/<code>stderr</code> from that point (live while it runs), then <code>exit</code>; the id <code>daemon</code> reads the boot daemon's log (<em>The boot daemon</em>)</td></tr><tr><td><code>0x19</code></td><td><code>attached</code></td><td>agent → host</td><td><code>{"offset":n,"size":n,"running":bool}</code></td><td><code>offset</code> is where it starts (for <code>tail</code>, the size less <code>tail</code>, at least 0)</td></tr><tr><td><code>0x1a</code></td><td><code>cmds</code></td><td>host → agent</td><td><code>{}</code></td><td><code>cmd_list</code></td></tr><tr><td><code>0x1b</code></td><td><code>cmd_list</code></td><td>agent → host</td><td><code>{"cmds":[{"id","running","pid","started_ms","bytes","exit":{…}|null}]}</code></td><td>newest first</td></tr><tr><td><code>0x1c</code></td><td><code>cmd_kill</code></td><td>host → agent</td><td><code>{"id":"…","signal":"SIGTERM"}</code></td><td><code>ok {"running":bool}</code>; a running command's process group is signalled (<code>SIGKILL</code> by default); a finished one is left as it is (<code>running: false</code>)</td></tr><tr><td><code>0x1d</code></td><td><code>cmd_forget</code></td><td>host → agent</td><td><code>{"id":"…"}</code></td><td><code>ok {}</code>; a finished command's directory removed (a running one: <code>bad_request</code>)</td></tr><tr><td><code>0x1e</code></td><td><code>wait</code></td><td>host → agent</td><td><code>{"id":"…"}</code></td><td><code>exit</code> (a detached command's, with the exit file's fields) when the command ends, at once if it has; no output; the host's to close</td></tr><tr><td><code>0x20</code></td><td><code>ping</code></td><td>host → agent</td><td><code>{}</code></td><td><code>pong</code></td></tr><tr><td><code>0x22</code></td><td><code>files_put</code></td><td>host → agent</td><td><code>{"path":"/work/x","format":"tar","size":n}</code></td><td><code>data</code> frames, <code>end</code> → <code>ok</code> or <code>error</code></td></tr><tr><td><code>0x23</code></td><td><code>files_get</code></td><td>host → agent</td><td><code>{"path":"/work/f"}</code></td><td><code>file</code>, <code>data</code> frames, <code>end</code>; or <code>error</code></td></tr><tr><td><code>0x24</code></td><td><code>file</code></td><td>agent → host</td><td><code>{"size":n}</code></td><td>before a file's <code>data</code></td></tr><tr><td><code>0x25</code></td><td><code>halt</code></td><td>host → agent</td><td><code>{}</code></td><td><code>halting</code>, then the guest ends</td></tr><tr><td><code>0x26</code></td><td><code>halting</code></td><td>agent → host</td><td><code>{"mem_peak_bytes":n}</code></td><td>the most memory the guest needed at once since the boot: <code>MemTotal</code> less <code>MemAvailable</code>, so without the page cache it could have dropped, looked at once a second (a need shorter than that can be missed), and all of <code>MemTotal</code> once the kernel has killed a process for want of memory; absent if it was never read, and from an older agent</td></tr><tr><td><code>0x27</code></td><td><code>ok</code></td><td>agent → host</td><td><code>{"files":n,"bytes":n}</code></td><td>an upload's, <code>connect</code>'s, or cmd control's answer</td></tr><tr><td><code>0x28</code></td><td><code>connect</code></td><td>host → agent</td><td><code>{"unix":"/run/..."}</code> or <code>{"tcp_port":n}</code></td><td><code>ok {}</code>, then the connection switches one-way to the framed tunnel (<code>0x00</code>/<code>0x01</code>/<code>0x02</code>); or <code>error</code> (<code>refused</code> for disallowed targets, <code>io_error</code> on dial failure). Unix targets must be absolute printable paths under <code>/run/</code> or <code>/work/</code>, with no empty or <code>.</code> components, no <code>..</code>, and no <code>sb</code> or <code>.sb</code> first component; they are opened with <code>openat2</code> beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0, the bridge port and 18787 (the capability relay) are refused; connect timeout is 5 s.</td></tr><tr><td><code>0x30</code></td><td><code>data</code></td><td>both</td><td>bytes</td><td>a tar or a file, in frames of ≤ 64 KiB</td></tr><tr><td><code>0x31</code></td><td><code>end</code></td><td>both</td><td><code>{}</code></td><td>the last <code>data</code> of a stream</td></tr><tr><td><code>0x40</code></td><td><code>error</code></td><td>agent → host</td><td><code>{"code":"…","message":"…"}</code></td><td><strong>the last frame</strong> of a failed operation</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>type</th><th>frame</th><th>way</th><th>body</th><th>then</th></tr></thead><tbody><tr><td><code>0x01</code></td><td><code>ready</code></td><td>agent → host</td><td><code>{"v":3,"agent":"hostside-agent","build":"a1b2c3d","work":"rw","boot_ms":n}</code></td><td>the first frame of every connection; <code>build</code> is the agent's build as <code>image/build.sh</code> stamped it (the source's short commit, <code>+dirty</code> on an unclean tree), absent when cargo built the agent without it</td></tr><tr><td><code>0x02</code></td><td><code>pong</code></td><td>agent → host</td><td><code>{"v":3,"uptime_ms":n,"work":"rw","work_size_bytes":n,"work_free_bytes":n,"orphans":n,"mem_total_bytes":n,"mem_available_bytes":n,"mem_peak_bytes":n,"daemon_alive":bool}</code></td><td>answers <code>ping</code>; the two byte counts are the workspace's (<code>statvfs</code>), absent without one; <code>orphans</code> is the count of processes the reaper has buried since the boot; the two memory counts are the guest's (<code>MemTotal</code> and <code>MemAvailable</code> of <code>/proc/meminfo</code>, in bytes), absent if it cannot be read; <code>mem_peak_bytes</code> is <code>halting</code>'s, so far; <code>daemon_alive</code> is present when <code>hostside.daemon</code> was configured</td></tr><tr><td><code>0x10</code></td><td><code>exec</code></td><td>host → agent</td><td><code>{"argv":["…"],"env":{},"cwd":"/work","uid":1000}</code>, and for a detached one <code>"id":"…"</code>, <code>"detach":true</code></td><td><code>started</code>, the streams, <code>exit</code></td></tr><tr><td><code>0x11</code></td><td><code>started</code></td><td>agent → host</td><td><code>{"pid":n}</code></td><td></td></tr><tr><td><code>0x12</code></td><td><code>stdout</code></td><td>agent → host</td><td>bytes</td><td></td></tr><tr><td><code>0x13</code></td><td><code>stderr</code></td><td>agent → host</td><td>bytes</td><td></td></tr><tr><td><code>0x14</code></td><td><code>stdin</code></td><td>host → agent</td><td>bytes</td><td>written to the command's stdin</td></tr><tr><td><code>0x15</code></td><td><code>stdin_eof</code></td><td>host → agent</td><td><code>{}</code></td><td>the command's stdin is closed: the end of input as a frame</td></tr><tr><td><code>0x16</code></td><td><code>exit</code></td><td>agent → host</td><td><code>{"code":0}</code> or <code>{"signal":"SIGKILL"}</code> or <code>{"error":"spawn","message":"…"}</code></td><td><strong>the last frame</strong>; the agent then closes</td></tr><tr><td><code>0x17</code></td><td><code>kill</code></td><td>host → agent</td><td><code>{"signal":"SIGTERM"}</code></td><td>the process group is signalled (<code>SIGKILL</code> by default); <code>exit</code> follows</td></tr><tr><td><code>0x18</code></td><td><code>attach</code></td><td>host → agent</td><td><code>{"id":"…","offset":n}</code> or <code>{"id":"…","tail":n}</code>; neither: from the first byte</td><td><code>attached</code>, then <code>stdout</code>/<code>stderr</code> from that point (live while it runs), then <code>exit</code>; the id <code>daemon</code> reads the boot daemon's log (<em>The boot daemon</em>)</td></tr><tr><td><code>0x19</code></td><td><code>attached</code></td><td>agent → host</td><td><code>{"offset":n,"size":n,"running":bool}</code></td><td><code>offset</code> is where it starts (for <code>tail</code>, the size less <code>tail</code>, at least 0)</td></tr><tr><td><code>0x1a</code></td><td><code>cmds</code></td><td>host → agent</td><td><code>{}</code></td><td><code>cmd_list</code></td></tr><tr><td><code>0x1b</code></td><td><code>cmd_list</code></td><td>agent → host</td><td><code>{"cmds":[{"id","running","pid","started_ms","bytes","exit":{…}|null}]}</code></td><td>newest first</td></tr><tr><td><code>0x1c</code></td><td><code>cmd_kill</code></td><td>host → agent</td><td><code>{"id":"…","signal":"SIGTERM"}</code></td><td><code>ok {"running":bool}</code>; a running command's process group is signalled (<code>SIGKILL</code> by default); a finished one is left as it is (<code>running: false</code>)</td></tr><tr><td><code>0x1d</code></td><td><code>cmd_forget</code></td><td>host → agent</td><td><code>{"id":"…"}</code></td><td><code>ok {}</code>; a finished command's directory removed (a running one: <code>bad_request</code>)</td></tr><tr><td><code>0x1e</code></td><td><code>wait</code></td><td>host → agent</td><td><code>{"id":"…"}</code></td><td><code>exit</code> (a detached command's, with the exit file's fields) when the command ends, at once if it has; no output; the host's to close</td></tr><tr><td><code>0x20</code></td><td><code>ping</code></td><td>host → agent</td><td><code>{}</code></td><td><code>pong</code></td></tr><tr><td><code>0x22</code></td><td><code>files_put</code></td><td>host → agent</td><td><code>{"path":"/work/x","format":"tar","size":n}</code></td><td><code>data</code> frames, <code>end</code> → <code>ok</code> or <code>error</code></td></tr><tr><td><code>0x23</code></td><td><code>files_get</code></td><td>host → agent</td><td><code>{"path":"/work/f"}</code></td><td><code>file</code>, <code>data</code> frames, <code>end</code>; or <code>error</code></td></tr><tr><td><code>0x24</code></td><td><code>file</code></td><td>agent → host</td><td><code>{"size":n}</code></td><td>before a file's <code>data</code></td></tr><tr><td><code>0x25</code></td><td><code>halt</code></td><td>host → agent</td><td><code>{}</code></td><td><code>halting</code>, then the guest ends</td></tr><tr><td><code>0x26</code></td><td><code>halting</code></td><td>agent → host</td><td><code>{"mem_peak_bytes":n}</code></td><td>the most memory the guest needed at once since the boot: <code>MemTotal</code> less <code>MemAvailable</code>, so without the page cache it could have dropped, looked at once a second (a need shorter than that can be missed), and all of <code>MemTotal</code> once the kernel has killed a process for want of memory; absent if it was never read, and from an older agent</td></tr><tr><td><code>0x27</code></td><td><code>ok</code></td><td>agent → host</td><td><code>{"files":n,"bytes":n}</code></td><td>an upload's, <code>connect</code>'s, or cmd control's answer</td></tr><tr><td><code>0x28</code></td><td><code>connect</code></td><td>host → agent</td><td><code>{"unix":"/run/..."}</code> or <code>{"tcp_port":n}</code></td><td><code>ok {}</code>, then the connection switches one-way to the framed tunnel (<code>0x00</code>/<code>0x01</code>/<code>0x02</code>); or <code>error</code> (<code>refused</code> for disallowed targets, <code>io_error</code> on dial failure). Unix targets must be absolute printable paths under <code>/run/</code> or <code>/work/</code>, with no empty or <code>.</code> components, no <code>..</code>, and not under <code>/run/hostside</code> (the agent's, holding its capability socket) or <code>/work/.sb</code>; they are opened with <code>openat2</code> beneath the root without symlinks, must be sockets, and the peer PID must not be the agent. TCP targets are loopback only; port 0, the bridge port and 18787 (the capability relay) are refused; connect timeout is 5 s.</td></tr><tr><td><code>0x30</code></td><td><code>data</code></td><td>both</td><td>bytes</td><td>a tar or a file, in frames of ≤ 64 KiB</td></tr><tr><td><code>0x31</code></td><td><code>end</code></td><td>both</td><td><code>{}</code></td><td>the last <code>data</code> of a stream</td></tr><tr><td><code>0x40</code></td><td><code>error</code></td><td>agent → host</td><td><code>{"code":"…","message":"…"}</code></td><td><strong>the last frame</strong> of a failed operation</td></tr></tbody></table></div>
 <p>Unknown types are <code>0x00</code>…<code>0xff</code> reserved: one the agent does not know is
 <code>unknown_frame</code> (its message names the type and its number), and the
 connection closes. Most often it is an image older than its host (a frame
@@ -425,7 +464,8 @@ uses is built before, and every syscall's answer is checked.</li>
 The whole tar is at most <strong>1 GiB</strong> (<code>PUT_MAX</code>), compressed and expanded
 alike (a gzip stream is capped as it expands: a bomb is <code>too_large</code>, not
 spent); over it is <code>too_large</code> and nothing is kept. The tar is staged on
-the workspace (<code>/work/.sb/stage/</code>, root's alone), created exclusively through
+the workspace (<code>.sb/stage/</code>, root's alone, through the descriptor of <code>.sb</code> the
+agent holds from boot), created exclusively through
 the opened staging directory without following links and read through its open
 file descriptor, never in memory, and
 <strong>judged whole before a byte is written</strong>:</p>
@@ -515,8 +555,9 @@ looked for on its connection, and a frame the host sends there is dropped.
 Everything that can fail is done before the fork (the directory, the pipes,
 the three threads of the command), and a fault there is <code>io_error</code> or
 <code>spawn</code> and leaves nothing: the id stays free, no directory is kept.</p>
-<p><strong>What is kept</strong> is under <code>/work/.sb/cmd/&lt;id&gt;/</code>, all root's, reached only
-through directory descriptors: <code>/work</code>'s, then <code>.sb/cmd</code> by <code>openat2</code>
+<p><strong>What is kept</strong> is under <code>.sb/cmd/&lt;id&gt;/</code>, all root's, reached only
+through directory descriptors: the one of <code>.sb</code> the agent holds from boot
+(step 7 of the boot), then <code>cmd</code> by <code>openat2</code>
 (<code>RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS</code>, as an upload's destination is),
 then the command's directory and its files by name under it. A symlink is
 never walked, and the sandbox user cannot enter <code>.sb</code> (root's <code>0700</code>) to
@@ -641,7 +682,7 @@ at boot as uid 1000, in the sandbox user's home, with the image's default
 environment. It is no detached command: it has no id of the host's, it is
 not in the table, <code>cmds</code> does not list it, and nothing signals, waits for or
 forgets it. What it prints is kept:</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>where</td><td><code>/work/.sb/daemon/log</code>, root's, <code>0600</code>, under <code>.sb</code> which the sandbox user cannot enter</td></tr><tr><td>framing</td><td>a detached command's log, record for record (<code>cmdlog.rs</code>): <code>u8 stream \| u32_be length \| bytes</code>, one writer for the two pipes, so records never interleave</td></tr><tr><td>cap</td><td><strong>16 MiB</strong> of output, stdout and stderr together, as a command's (<code>LOG_MAX</code>); the record that reaches it is cut to fit</td></tr><tr><td>fresh</td><td>the log is <strong>truncated each time the daemon starts</strong>, which is each boot: it holds this boot's output, never an earlier one's</td></tr><tr><td>needs</td><td>a workspace mounted <code>rw</code>; with none (<code>ro</code>, <code>none</code>), or a log that cannot be made, the output goes nowhere, as before, and the console says so</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>where</td><td><code>/work/.sb/daemon/log</code> (under the cover: step 7 of <em>The boot</em>), root's, <code>0600</code>, under <code>.sb</code> which the sandbox user cannot enter</td></tr><tr><td>framing</td><td>a detached command's log, record for record (<code>cmdlog.rs</code>): <code>u8 stream \| u32_be length \| bytes</code>, one writer for the two pipes, so records never interleave</td></tr><tr><td>cap</td><td><strong>16 MiB</strong> of output, stdout and stderr together, as a command's (<code>LOG_MAX</code>); the record that reaches it is cut to fit</td></tr><tr><td>fresh</td><td>the log is <strong>truncated each time the daemon starts</strong>, which is each boot: it holds this boot's output, never an earlier one's</td></tr><tr><td>needs</td><td>a workspace mounted <code>rw</code>; with none (<code>ro</code>, <code>none</code>), or a log that cannot be made, the output goes nowhere, as before, and the console says so</td></tr></tbody></table></div>
 <p><strong>The log ends the logging, never the daemon.</strong> At the cap, and when the
 workspace has no room (<code>ENOSPC</code>, <code>EDQUOT</code>) or a write fails, nothing more is
 written and the console says so once; the agent goes on taking the daemon's

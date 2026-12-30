@@ -5556,6 +5556,19 @@ loopback that is its only way out.
 - The workspace holds the overlay of the root's changes too, so what a
   command installs lasts with the workspace; the agent's caches
   (`CARGO_HOME`, npm's, pip's) live there.
+- The overlay and the agent's own records are in `/work/.sb`, and a command
+  that walks `/work` does not reach them: an empty tmpfs of its own covers
+  that name in the guest. So `chmod -R` or `chown -R` over `/work`, even
+  as root, succeeds and changes nothing the agent keeps (nor does one over
+  `/`), and
+  `rm -rf /work/.sb` fails (the mount is busy) and removes nothing
+  (docs/engine.md, *The boot*, step 7). A root command that needs the real
+  one takes the cover off in a mount namespace of its own
+  (`unshare -m sh -c 'umount /work/.sb && ...'`), as an export's and an
+  import's helper do; one that unmounts the cover for the whole guest
+  reaches it too, and a `.sb` the next boot does not find root's in mode
+  `0700` is removed, with the overlay, and the boot says so on the console
+  (*The console*).
 
 ## Out of scope for the MVP
 

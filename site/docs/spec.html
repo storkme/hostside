@@ -5003,6 +5003,19 @@ boundary.</li>
 <li>The workspace holds the overlay of the root's changes too, so what a
 command installs lasts with the workspace; the agent's caches
 (<code>CARGO_HOME</code>, npm's, pip's) live there.</li>
+<li>The overlay and the agent's own records are in <code>/work/.sb</code>, and a command
+that walks <code>/work</code> does not reach them: an empty tmpfs of its own covers
+that name in the guest. So <code>chmod -R</code> or <code>chown -R</code> over <code>/work</code>, even
+as root, succeeds and changes nothing the agent keeps (nor does one over
+<code>/</code>), and
+<code>rm -rf /work/.sb</code> fails (the mount is busy) and removes nothing
+(docs/engine.md, <em>The boot</em>, step 7). A root command that needs the real
+one takes the cover off in a mount namespace of its own
+(<code>unshare -m sh -c 'umount /work/.sb &amp;&amp; ...'</code>), as an export's and an
+import's helper do; one that unmounts the cover for the whole guest
+reaches it too, and a <code>.sb</code> the next boot does not find root's in mode
+<code>0700</code> is removed, with the overlay, and the boot says so on the console
+(<em>The console</em>).</li>
 </ul>
 <h2 id="out-of-scope-for-the-mvp">Out of scope for the MVP</h2>
 <ul>

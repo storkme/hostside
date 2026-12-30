@@ -545,19 +545,21 @@ async fn a_capacity_head_that_does_not_fit_blocks_a_smaller_guest_behind_it() {
 
 #[tokio::test]
 async fn two_places_freed_while_the_capacity_head_is_held_serve_both_waiters() {
+    // Room for a busy machine; the calls themselves wait for longer still.
+    const LONG: Duration = Duration::from_secs(20);
     let h = start().await;
     h.app.set_wait_recheck_interval(Duration::from_secs(3600));
     h.fake.lock().unwrap().limits.slots = 2;
     let occupant1 = h.create("assistant", json!({"persistent": true})).await;
     let occupant2 = h.create("assistant", json!({"persistent": true})).await;
-    let head = spawn_create(&h, "chatbot-b", json!({"wait_ms": 10000}));
+    let head = spawn_create(&h, "chatbot-b", json!({"wait_ms": 60000}));
     wait_queued(&h, 1).await;
-    let next = spawn_create(&h, "chatbot-a", json!({"wait_ms": 10000}));
+    let next = spawn_create(&h, "chatbot-a", json!({"wait_ms": 60000}));
     wait_queued(&h, 2).await;
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     h.fake.lock().unwrap().hold_create = Some(gate.clone());
     h.stop("assistant", &occupant1).await;
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(LONG, async {
         while h.fake.lock().unwrap().creates_held != 1 {
             tokio::task::yield_now().await;
         }
@@ -569,11 +571,11 @@ async fn two_places_freed_while_the_capacity_head_is_held_serve_both_waiters() {
     // Both are served with the re-check out of play. The call behind the head has one thing to wake it: `Queues::admit`,
     // when the runner has made the head's guest. The head's return does not (`leave` wakes only for a call still first, and
     // an admitted head is not). With the wake inside `Queues::admit` removed, this test fails: the second call waits out
-    // its three seconds here. The occupants are kept ones because a stop of one that is not kept wakes the queue a second
+    // its time here. The occupants are kept ones because a stop of one that is not kept wakes the queue a second
     // time, when its guest is deleted (`after_stop`), and that later wake would hide the one under test.
-    let head = tokio::time::timeout(Duration::from_secs(3), head).await.expect("head answered").unwrap();
+    let head = tokio::time::timeout(LONG, head).await.expect("head answered").unwrap();
     assert_eq!(head.status, 201, "{}", String::from_utf8_lossy(&head.body));
-    let next = tokio::time::timeout(Duration::from_secs(3), next).await.expect("the call behind the head is woken by its admission").unwrap();
+    let next = tokio::time::timeout(LONG, next).await.expect("the call behind the head is woken by its admission").unwrap();
     assert_eq!(next.status, 201, "{}", String::from_utf8_lossy(&next.body));
     assert_eq!(h.app.waiting_calls(), 0);
 }

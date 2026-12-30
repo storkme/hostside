@@ -142,10 +142,7 @@ async fn changeable(app: &App, row: &Row) -> Result<(), BrokerError> {
 /// A stopped row may have a running guest: a resume's boot whose answer was lost (HS-251). It is
 /// stopped before the row alone is changed, or its proxy would keep what the row no longer says.
 async fn settled(app: &App, row: &Row) -> Result<(), BrokerError> {
-    if row.status != "stopped" {
-        return Ok(());
-    }
-    super::resume::settle_lost_boot(app, row, "a network change").await
+    super::resume::settle_stopped(app, row, "a network change").await
 }
 
 /// The audit row of a grant given, withdrawn or ended.

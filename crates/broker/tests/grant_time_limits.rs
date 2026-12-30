@@ -414,3 +414,29 @@ async fn an_until_sent_back_as_read_keeps_the_end_unchanged() {
     assert_eq!((r.status, r.json()["until"]["a.read"].as_str()), (200, Some(whole.replace('Z', ".000Z").as_str())), "{}", r.json());
 }
 
+/// A resume whose answer was lost leaves a guest running under a `stopped` row: a capability's end
+/// stops that guest before the row alone is changed. While the runner can't, the row keeps the
+/// grant and the end is tried again.
+#[tokio::test]
+async fn a_limit_that_ends_after_a_lost_boot_stops_its_guest_first() {
+    let h = start_with(caps).await;
+    let name = h.create("assistant", json!({"persistent":true,"grants":["a.read","b.read"],"for_ms":{"a.read":600_000}})).await;
+    assert_eq!(h.stop("assistant", &name).await.status, 200);
+    h.fake.lock().unwrap().fail_start_after_boot = true;
+    assert_eq!(h.call("assistant", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await.status, 502);
+    assert_eq!((h.status_of(&name).as_str(), h.on_runner(&name).0.as_str()), ("stopped", "running"));
+    // The first stop fails before it is applied.
+    h.fake.lock().unwrap().fail_on = Some(("/stop".into(), 500, json!({"error": {"code": "internal", "message": "no"}})));
+    // The end comes now, however long the steps above took: another sandbox's limit wakes the timer,
+    // which reads every row's.
+    let past = json!({"a.read": hostsided::now_ms() - 1}).to_string();
+    assert_eq!(h.sql_exec("UPDATE sandboxes SET grant_until = ?1 WHERE name = ?2", [&past, &name]), 1);
+    h.create("assistant", json!({"grants":["a.read"],"for_ms":{"a.read":600_000}})).await;
+    h.until("the stop is asked for and refused", |h| h.fake.lock().unwrap().fail_on.is_none()).await;
+    let o = h.call("assistant", "GET", &format!("/v1/sandboxes/{name}"), None).await.json();
+    assert_eq!((o["grants"].clone(), h.on_runner(&name).0.as_str()), (json!(["a.read", "b.read"]), "running"), "{o}");
+    // Tried again five seconds later.
+    h.until("the guest is stopped", |h| h.on_runner(&name).0 == "stopped").await;
+    h.until("the row is changed", |h| !h.sql::<String>("SELECT grants FROM sandboxes ORDER BY id LIMIT 1").contains("a.read")).await;
+    assert_eq!(expired_audit(&h, &name).await["by"], "time_limit");
+}

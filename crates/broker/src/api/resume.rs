@@ -84,6 +84,8 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::no_guest(&row))?;
     let runner = app.runner_of(&row)?;
     settle_lost_boot(app, &row, "a resume").await?;
+    // Read again: a grant's end below settles a boot the row still has the mark of.
+    let row = app.row(row.id)?;
 
     let Asked { session, grants: requested_until, task } = judge_body(call, &row, &m)?;
     let row = without_overdue_grants(app, row, &m).await?;
@@ -200,6 +202,15 @@ pub(super) async fn settle_lost_boot(app: &App, row: &Row, what: &str) -> Result
         Ok(()) => Ok(()),
         Err(Unsettled::Runner(e)) => Err(app.runner_err(row, e, what)),
         Err(Unsettled::Busy | Unsettled::Db) => Err(BrokerError::internal()),
+    }
+}
+
+/// [`settle_lost_boot`] for a change that a stopped row takes alone: its guest may run, and would
+/// keep what the row no longer says.
+pub(super) async fn settle_stopped(app: &App, row: &Row, what: &str) -> Result<(), BrokerError> {
+    match row.status.as_str() {
+        "stopped" => settle_lost_boot(app, row, what).await,
+        _ => Ok(()),
     }
 }
 

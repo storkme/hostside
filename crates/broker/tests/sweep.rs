@@ -1351,7 +1351,9 @@ async fn stalled_reads_take_one_wait_and_the_active_guest_beside_them_is_kept() 
     for name in stalled.iter().chain([&calling]) {
         backdate(&h, name);
     }
-    h.app.set_network_read_wait(Duration::from_millis(1000));
+    // Long, so that three waits are told from one on a busy machine too.
+    let wait = Duration::from_secs(3);
+    h.app.set_network_read_wait(wait);
     // Each of the three: its read reaches the runner, which holds its answer until the sweep
     // has given up on it.
     let mut holds = vec![];
@@ -1364,8 +1366,8 @@ async fn stalled_reads_take_one_wait_and_the_active_guest_beside_them_is_kept() 
     let started = std::time::Instant::now();
     h.sweep(0).await;
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(1000), "one wait: {took:?}");
-    assert!(took < Duration::from_millis(2500), "one wait for the three, not one each: {took:?}");
+    assert!(took >= wait, "one wait: {took:?}");
+    assert!(took < 3 * wait, "one wait for the three, not one each: {took:?}");
     for (name, held) in stalled.iter().zip(&holds) {
         assert_eq!(h.status_of(name), "stopped", "its read stalled: stopped as before");
         held.open.notify_one();

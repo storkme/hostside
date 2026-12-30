@@ -1177,6 +1177,8 @@ pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerEr
     let mut until = row.grant_until()?;
     let expired = row.overdue_grants(now_ms())?;
     if expired.is_empty() { return Ok(net); }
+    // Not settled yet: nothing is written, and the end is tried again.
+    resume::settle_stopped(app, row, "a grant's end").await?;
     until.retain(|name, _| !expired.contains(name));
     let next: Vec<String> = row.menu_grants().into_iter().filter(|g| !expired.contains(g)).collect();
     let own_granted: Vec<String> = row.own_granted().into_iter().filter(|g| !expired.contains(g)).collect();

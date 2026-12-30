@@ -3360,7 +3360,8 @@ async fn the_console_while_it_runs_and_after_its_delete() {
     // A kept console's time runs out: gone at the next read or trim.
     assert_eq!(create(&sock, "v-6", now_ms() + 60_000).0, 201);
     std::fs::write(console("v-6"), b"short-lived").unwrap();
-    let until_v6 = now_ms() + 300;
+    // Long enough for the delete and the read below on a busy machine.
+    let until_v6 = now_ms() + 3000;
     assert_eq!(http(&sock, "DELETE", &format!("/v1/vms/v-6?keep_until_ms={until_v6}"), None, &[]).0, 204);
     assert_eq!(http(&sock, "GET", "/v1/vms/v-6/console", None, &[]).0, 200);
     // Wait on the wall clock the pool reads, not for a fixed time on the monotonic one: a

@@ -2145,7 +2145,8 @@ the millisecond.
   on (*Capabilities*). It writes the `grants` audit row itself, with `"by":
   "time_limit"`. The time holds while the sandbox is stopped: a stopped
   sandbox's stored grant is removed from its row at that time (nothing is
-  sent to a runner), and a resume never boots a grant whose time had passed
+  sent to a runner, unless a resume's answer was lost: the guest that boot may
+  have left running is stopped first), and a resume never boots a grant whose time had passed
   when it began. A create from the sandbox (`source.from`) is judged without
   such a grant, and an environment never keeps a grant that has a limit
   (*Environments*). The removal waits for any other change to the sandbox under

@@ -83,14 +83,14 @@ As of 7 December 2026, and not rerun since for this page:
 
 ## The release downloads
 
-0.7.0, on 27 December 2026, with the files that were then published:
+0.8.0, on 31 December 2026, with the files that were then published:
 
 - **Installed on fresh rented servers:** x86-64 (Debian 12) and arm64 (Ubuntu 24.04), neither with
   Docker, by the one-line script of [the install page](install.md) with the download handed to it from
   the server's own disk, as it was not published yet. On each: a sandbox made and used, stopped and
   resumed; the server rebooted, after which a sandbox that ran and one that was stopped both resumed
-  with their files; and 0.6.0 upgraded to 0.7.0, with the same two kept.
-- **The proof on real microVMs** on the x86-64 programs, on the author's machine: 683 of 683 checks.
+  with their files; and 0.7.0 upgraded to 0.8.0, with the same two kept.
+- **The proof on real microVMs** on the x86-64 programs, on the author's machine: 699 of 699 checks.
 
 The records of these runs are not public.
 

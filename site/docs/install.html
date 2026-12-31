@@ -143,7 +143,7 @@ guest image. It needs what is named above, <code>curl</code>, <code>tar</code> a
 the network. The installer builds the guest image in a temporary VM, below. (0.4.0, the first
 release with a download, needs Docker with buildx for that.)
 Fetch it, check it, unpack it, and run the installer:</p>
-<pre tabindex="0"><code class="language-sh"><span class="hl-var">v</span><span class="hl-punct">=</span>0.7.0<span class="hl-punct">;</span> <span class="hl-var">arch</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>uname -m<span class="hl-punct">)</span>   <span class="hl-comment"># x86_64 or aarch64</span>
+<pre tabindex="0"><code class="language-sh"><span class="hl-var">v</span><span class="hl-punct">=</span>0.8.0<span class="hl-punct">;</span> <span class="hl-var">arch</span><span class="hl-punct">=</span><span class="hl-punct">$(</span>uname -m<span class="hl-punct">)</span>   <span class="hl-comment"># x86_64 or aarch64</span>
 <span class="hl-var">u</span><span class="hl-punct">=</span>https://github.com/storkme/hostside/releases/download/v<span class="hl-var">$v</span>
 curl -fLO <span class="hl-var">$u</span>/hostside-<span class="hl-var">$v</span>-<span class="hl-var">$arch</span>.tar.gz -fLO <span class="hl-var">$u</span>/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
@@ -216,7 +216,7 @@ checkout's <code>target/release/</code>, <code>image/out/</code> and the kernel 
 cache, so they are on the host: built there, or copied over from a machine
 that built them.</p>
 <p><strong>Get the code, and build:</strong></p>
-<pre tabindex="0"><code class="language-sh">git clone --branch v0.7.0 https://github.com/storkme/hostside.git   <span class="hl-comment"># the release; without --branch, main as it is today</span>
+<pre tabindex="0"><code class="language-sh">git clone --branch v0.8.0 https://github.com/storkme/hostside.git   <span class="hl-comment"># the release; without --branch, main as it is today</span>
 cd hostside
 rustup target add <span class="hl-string">"$(uname -m)-unknown-linux-musl"</span>   <span class="hl-comment"># in the checkout: it adds to the Rust the checkout pins</span>
 image/fetch-kernel.sh            <span class="hl-comment"># the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)</span>

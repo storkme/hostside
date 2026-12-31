@@ -15,7 +15,7 @@ From source, for now: there is no Mac download. It takes Rust
 (`xcode-select --install`), which bring `git` too.
 
 ```sh
-cargo install --locked --git https://github.com/storkme/hostside --tag v0.7.0 hostside --bin hostside
+cargo install --locked --git https://github.com/storkme/hostside --tag v0.8.0 hostside --bin hostside
 hostside --version
 ```
 

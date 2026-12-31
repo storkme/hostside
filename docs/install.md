@@ -58,7 +58,7 @@ release with a download, needs Docker with buildx for that.)
 Fetch it, check it, unpack it, and run the installer:
 
 ```sh
-v=0.7.0; arch=$(uname -m)   # x86_64 or aarch64
+v=0.8.0; arch=$(uname -m)   # x86_64 or aarch64
 u=https://github.com/storkme/hostside/releases/download/v$v
 curl -fLO $u/hostside-$v-$arch.tar.gz -fLO $u/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
@@ -151,7 +151,7 @@ that built them.
 **Get the code, and build:**
 
 ```sh
-git clone --branch v0.7.0 https://github.com/storkme/hostside.git   # the release; without --branch, main as it is today
+git clone --branch v0.8.0 https://github.com/storkme/hostside.git   # the release; without --branch, main as it is today
 cd hostside
 rustup target add "$(uname -m)-unknown-linux-musl"   # in the checkout: it adds to the Rust the checkout pins
 image/fetch-kernel.sh            # the kernel and Firecracker into ~/.cache/hostside/ ($XDG_CACHE_HOME/hostside/ when set)

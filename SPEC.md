@@ -991,7 +991,7 @@ the key has none of the three and every key below, as before.
 
 ```json
 {
-  "version": "0.7.0",
+  "version": "0.8.0",
   "commit": "7d36640",
   "arch": "x86_64",
   "base": "<64 hex>",

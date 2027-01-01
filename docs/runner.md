@@ -1777,6 +1777,11 @@ an unknown key, `bad_request`. It orders guests against each
 other when the host, or the unit's `MemoryMax`, runs out. It does not spare
 anything from a guest's own `memory.max`: a guest past it is ended
 whatever its level.
+It says who goes first, not that only one goes. The kernel can end a second
+guest some milliseconds after the first, at 0 too: a worker of its own (KVM's
+async page faults) is still bringing in memory for the guest it has just ended,
+and finds the limit still reached. Seen on kernel 6.6 under a shared limit in 4
+of 17 kills with the bigger guest marked, and in 2 of 13 with none marked.
 
 **A runner that stops** (SIGTERM or SIGINT: a restart of the service, an
 upgrade, a host's shutdown) halts its guests before it exits, so that what each

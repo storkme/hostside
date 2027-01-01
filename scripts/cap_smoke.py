@@ -767,6 +767,7 @@ def smoke_killed_first(sock_path):
     print(f"\n=== Phase 1l: killed_first (HS-360) ({sock_path}) ===", flush=True)
     mib = 1 << 20
     KF_CAP_MIB = 3072
+    KF_TRIES = 3
     was_max = None
 
     def read(path):
@@ -809,8 +810,26 @@ def smoke_killed_first(sock_path):
             time.sleep(1)
         return None
 
-    def half(label, small_first):
+    def killed(cg):
+        """How many of this guest's processes an OOM killer has ended; 0 once the cgroup is gone."""
+        try:
+            return int(re.search(r"^oom_kill (\d+)$", read(os.path.join(cg, "memory.events.local")), re.M).group(1))
+        except OSError:
+            return 0
+
+    def watch(marked_cg, other_cg, seen, stop):
+        """Puts in `seen` the guests whose count rose, in the order they did. Two a look apart (some 0.2 ms) are told
+        apart; two in one look are not, and go in as one entry."""
+        while not stop.is_set() and sum(len(e) for e in seen) < 2:
+            new = {w for w, cg in (("marked", marked_cg), ("other", other_cg)) if not any(w in e for e in seen) and killed(cg)}
+            if new:
+                seen.append(new)
+            time.sleep(0.0002)
+
+    def half(label, small_first, last):
+        """One half; True when it is to be run again (never on the `last` try)."""
         names = []
+        seen, stop = [], threading.Event()
         old_max = old_swap = None
         slug = label.replace(" ", "-")  # a task has no spaces
         try:
@@ -851,11 +870,23 @@ def smoke_killed_first(sock_path):
 
             # The bigger grows by 600 MiB: past the shared limit at 450, when it holds more than the smaller, and
             # within it (by some 100 MiB) once the smaller is gone.
+            threading.Thread(target=watch, args=(marked_cg, other_cg, seen, stop), daemon=True).start()
             st, out, err, _ = run_cmd(sock_path, big, "python3 -c 'import time; b = bytearray(b\"x\") * (600 << 20); time.sleep(2); print(len(b))'", timeout_ms=240000, http_timeout=300)
             big_done = st == 200 and out == str(600 * mib)
             dead, alive = (small, big) if small_first else (big, small)
             n = stopped_notice(dead)
             check(f"killed_first {label}: the marked {'smaller' if small_first else 'bigger'} guest ends out_of_memory", n is not None and n.get("reason") == "out_of_memory", f"{n}")
+            # The kernel can end the other one too, a few ms after: its worker is still bringing in memory for the
+            # guest just ended, and finds the limit still reached (docs/runner.md, First to go; HS-361). What is
+            # promised is who goes first, so that is checked; whether the other goes on, only where the kernel let it.
+            time.sleep(1)
+            if seen and seen[0] == {"marked", "other"} and not last:
+                print(f"     [killed_first {label}: both ended within one look, so the order isn't known; the half is run again]", flush=True)
+                return True
+            check(f"killed_first {label}: the marked guest is the first the kernel ends", bool(seen) and seen[0] == {"marked"}, f"in order: {[sorted(e) for e in seen]}")
+            if len(seen) == 2:
+                print(f"     [killed_first {label}: the kernel ended the other guest too, after the marked one (HS-361)]", flush=True)
+                return False
             if small_first:
                 check(f"killed_first {label}: the bigger's 600 MiB were had", big_done, f"HTTP {st} out={out!r} err={err!r}")
             st, out, err, _ = run_cmd(sock_path, alive, "echo still")
@@ -863,6 +894,7 @@ def smoke_killed_first(sock_path):
             st, sb = call(sock_path, "GET", f"/v1/sandboxes/{alive}")
             check(f"killed_first {label}: and is running", st == 200 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb.get('status') if isinstance(sb, dict) else sb}")
         finally:
+            stop.set()
             if old_max is not None:
                 with open(os.path.join(GUESTS_CG, "memory.max"), "w") as f:
                     f.write(f"{old_max}\n")
@@ -879,7 +911,9 @@ def smoke_killed_first(sock_path):
         return
     for label, small_first in (("smaller marked", True), ("bigger marked", False)):
         try:
-            half(label, small_first)
+            for go in range(KF_TRIES):
+                if not half(label, small_first, go == KF_TRIES - 1):
+                    break
         except (RuntimeError, OSError, ValueError) as e:
             check(f"killed_first {label}: ran", False, f"{type(e).__name__}: {e}")
     back = read(os.path.join(GUESTS_CG, "memory.max"))

@@ -1682,7 +1682,12 @@ cannot boot a guest with it"); a runner from before the field refuses it as
 an unknown key, <code>bad_request</code>. It orders guests against each
 other when the host, or the unit's <code>MemoryMax</code>, runs out. It does not spare
 anything from a guest's own <code>memory.max</code>: a guest past it is ended
-whatever its level.</p>
+whatever its level.
+It says who goes first, not that only one goes. The kernel can end a second
+guest some milliseconds after the first, at 0 too: a worker of its own (KVM's
+async page faults) is still bringing in memory for the guest it has just ended,
+and finds the limit still reached. Seen on kernel 6.6 under a shared limit in 4
+of 17 kills with the bigger guest marked, and in 2 of 13 with none marked.</p>
 <p><strong>A runner that stops</strong> (SIGTERM or SIGINT: a restart of the service, an
 upgrade, a host's shutdown) halts its guests before it exits, so that what each
 has written is on its disk; a guest that is killed instead loses what it had not

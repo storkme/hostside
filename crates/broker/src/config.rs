@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 #[path = "../../socket_path.rs"]
 mod socket_path;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub db_path: PathBuf,
@@ -78,7 +78,7 @@ pub struct Config {
 
 /// A runner: its API on a Unix socket (HTTP/1.1, docs/runner.md), which
 /// admits the broker's uid alone.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerCfg {
     pub socket: PathBuf,
@@ -137,7 +137,7 @@ impl RunnerCfg {
 }
 
 /// The broker's own limits, over every client.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     /// Bytes streamed back per response (cmd, logs, a file read) before
@@ -188,7 +188,7 @@ pub const DEFAULT_MAX_VCPUS: i64 = 2;
 
 /// A budget: caps shared by every client whose `budget` names it. `None`
 /// means not capped.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     pub max_running: Option<i64>,
@@ -223,7 +223,7 @@ impl Budget {
 
 /// Sweep thresholds, in seconds unless named otherwise. `interval_secs = 0`
 /// disables the sweep loop.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SweepCfg {
     pub interval_secs: u64,
@@ -261,7 +261,7 @@ impl Default for SweepCfg {
 }
 
 /// The private audit (ADR-0009, SPEC.md *The audit*).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuditCfg {
     /// Rows older than this many days are pruned by the sweep. At least 1:
@@ -276,7 +276,7 @@ impl Default for AuditCfg {
 }
 
 /// What of a sandbox is kept after it ends, and for how long (SPEC.md, *The console*).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LogsCfg {
     /// A sandbox's console is served this long after its end (its `logs_until`): after a
@@ -290,7 +290,7 @@ impl Default for LogsCfg {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientCfg {
     /// The `[budgets.<name>]` whose caps this client shares. `None` (since
@@ -698,7 +698,7 @@ fn yes() -> bool {
 /// unless `share_client_uid` says so, and its router is mounted on that one
 /// socket alone; the path may not be a client's. (Proposal 0004, Part A:
 /// list, revoke, stop.)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Control {
     pub listen: Listen,
@@ -1120,7 +1120,7 @@ fn old_names_in(root: &toml::Table) -> (Vec<OldName>, Vec<String>) {
 /// header is needed or read. `kind` is optional since 2026-12-06 (it was
 /// always `"unix"`): `listen = { path, uid }`, or `{ kind = "unix", path, uid }`
 /// as it always was written.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "toml::Table")]
 pub struct Listen {
     /// The socket's path. A client's entry may leave it out: [`Config::parse_all`] then puts
@@ -1194,7 +1194,7 @@ impl TryFrom<toml::Table> for Listen {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum UidSpec {
     Num(u32),
@@ -1340,7 +1340,8 @@ pub fn user_cstring(name: &str) -> Result<std::ffi::CString, String> {
 /// A user of this host by name (`getpwnam`).
 fn host_user(name: &str) -> Result<u32, String> {
     let c = user_cstring(name)?;
-    // Called once at start, before anything else could call getpw*.
+    // Called at the start, before anything else could call getpw*, and then by a reload's
+    // check alone, one at a time: nothing else in the broker calls getpw*.
     let pw = unsafe { libc::getpwnam(c.as_ptr()) };
     if pw.is_null() {
         return Err(format!("no such user {name:?}"));

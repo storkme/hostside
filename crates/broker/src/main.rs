@@ -8,8 +8,51 @@ use tracing_subscriber::EnvFilter;
 #[path = "../../log_cap.rs"]
 mod log_cap;
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // SIGHUP is a reload, never an end: ignored from here until the reload task catches it, so
+    // that a HUP while the broker starts ends nothing (one before then is lost). Caught, its
+    // handler is tokio's to the exit.
+    hostsided::reload::ignore_hangup();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--reload") {
+        reload(&args[1..]);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the tokio runtime");
+    runtime.block_on(run());
+}
+
+/// `hostsided --reload [--config PATH] [--pid PID]`: the file put in force in the running
+/// broker, whole or not at all, and the answer said (`reload.rs`).
+fn reload(args: &[String]) -> ! {
+    let mut path = hostsided::config::DEFAULT_PATH.to_string();
+    let mut pid = None;
+    let mut i = 0;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1)) {
+            ("--config", Some(p)) => path = p.clone(),
+            ("--pid", Some(p)) => pid = Some(p.parse::<u32>().unwrap_or_else(|_| usage_fail(&format!("--pid: {p:?} is not a pid")))),
+            _ => usage_fail(USAGE),
+        }
+        i += 2;
+    }
+    let said = hostsided::reload::cli(std::path::Path::new(&path), pid, &hostsided::reload::Kill, hostsided::reload::ANSWER_WAIT);
+    for line in said.out {
+        println!("hostsided: {line}");
+    }
+    for line in said.err {
+        eprintln!("hostsided: {line}");
+    }
+    std::process::exit(said.code);
+}
+
+const USAGE: &str = "usage: hostsided --version | hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided --reload [--config PATH] [--pid PID] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox> [--client CLIENT]|stop <sandbox> [--client CLIENT]|release <sandbox> [--client CLIENT]|unprotect <sandbox> [--client CLIENT]|rm-environment <client>/<name> [...]";
+
+fn usage_fail(msg: &str) -> ! {
+    eprintln!("hostsided: {msg}");
+    std::process::exit(2);
+}
+
+async fn run() {
     // `--version` alone: the line, and nothing else (no log, no config).
     if let [flag] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         if hostsided::build_stamp::is_version_flag(flag) {
@@ -29,7 +72,6 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    const USAGE: &str = "usage: hostsided --version | hostsided [--config PATH] | hostsided --check-config [PATH] | hostsided audit [...] | hostsided ps [...] | hostsided control ls|revoke <sandbox> [--client CLIENT]|stop <sandbox> [--client CLIENT]|release <sandbox> [--client CLIENT]|unprotect <sandbox> [--client CLIENT]|rm-environment <client>/<name> [...]";
     // The admin commands (SPEC.md, *The audit*): the database read-only,
     // beside a running broker; their output is the terminal's alone.
     match args.first().map(String::as_str) {
@@ -72,6 +114,8 @@ async fn main() {
         _ => fail(USAGE),
     };
     let text = hostsided::config::read_text(&path).unwrap_or_else(|e| fail(&e));
+    // What is in force is these bytes: the in-force file and the audit name them by it.
+    let sha256 = hostsided::reload::sha256_hex(text.as_bytes());
     // Every problem, one per line, not the first alone.
     let cfg = Config::parse_all(&text).unwrap_or_else(|problems| fail(&hostsided::config::problem_lines(&path, &problems)));
     // An old key name (the renames of 2026-12-06) is taken, and said once:
@@ -143,9 +187,15 @@ async fn main() {
     if let Err(e) = log_cap::start() {
         warn!(error = %e, "the log will not be cut as it grows");
     }
-    if let Err(e) = hostsided::start(cfg).await {
-        fail(&e);
-    }
+    // Caught from here: a HUP while the broker starts waits for the reload task, which acts on
+    // it once the broker serves and its in-force file is written.
+    let hups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("SIGHUP can be caught");
+    let running = match hostsided::start(cfg).await {
+        Ok(r) => r,
+        Err(e) => fail(&e),
+    };
+    hostsided::reload::note_start(&running.app, &sha256);
+    hostsided::reload::start(running.app.clone(), std::path::PathBuf::from(&path), sha256, hups).await;
     std::future::pending::<()>().await;
 }
 

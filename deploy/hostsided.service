@@ -23,6 +23,12 @@ Type=simple
 User=hostside
 Group=hostside
 ExecStart=/opt/hostside/hostsided --config /etc/hostside/config.toml
+# `systemctl reload`: the file put in force, whole or not at all, and no open call cut. It fails,
+# and says why, for a file with a problem or one that changes a key that needs a restart; nothing
+# changes then (docs/config-cookbook.md, *Changing the config without a restart*). `+`: as root,
+# outside the sandboxing below. A broker older than --reload writes no in-force file, and is not
+# signalled (it would end at SIGHUP); an older binary refuses --reload.
+ExecReload=+/opt/hostside/hostsided --reload --config /etc/hostside/config.toml --pid $MAINPID
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info

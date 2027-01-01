@@ -1212,6 +1212,57 @@ async fn look(app: &App, row: &Row, answered: &HashSet<String>) {
     }
 }
 
+/// Whether a running row is idle by `cfg` at `now` (unix s): its threshold passed since its last
+/// use. The sweep's idle rule, before it looks at the row's calls.
+fn idle_due(cfg: &Config, row: &Row, now: i64) -> bool {
+    let idle_secs = eff_idle(cfg, row);
+    idle_secs > 0 && now - row.last_used >= idle_secs
+}
+
+/// Whether the sweep stops a running row for idle, as it stands: idle, and no call or command of
+/// its open. Asked by the pass under the row's lock, and by a reload's count ([`due`]).
+fn stops(app: &App, cfg: &Config, row: &Row, now: i64) -> bool {
+    idle_due(cfg, row, now) && !busy(app, row)
+}
+
+/// Whether the sweep cuts a running row's network at `now`: open as long as its limit.
+fn cut_due(cfg: &Config, row: &Row, now: i64) -> bool {
+    row.net_since.is_some_and(|since| now - since >= eff_open(cfg, row))
+}
+
+/// Whether the sweep deletes a kept sandbox for its time at `now`: running or stopped, not held by
+/// an operator, and due ([`delete_due`]).
+fn deletes(cfg: &Config, row: &Row, now: i64) -> bool {
+    row.persistent && matches!(row.status.as_str(), "running" | "stopped") && !row.held && delete_due(cfg, row, now).is_some_and(|due| now >= due)
+}
+
+/// What a pass at `now` would do by `cfg`, counted from the rules the pass itself asks
+/// ([`stops`], [`cut_due`], [`deletes`]), on the rows as they are: the sandboxes it would stop
+/// for idle, those whose network it would cut, and the kept ones it would delete. A reload says
+/// it (proposal 0020). A row is counted once for the stop or the cut, as the pass does one; a
+/// kept one it stops may be deleted by the same pass, and is counted there too. A look at the
+/// network counts that finds use (HS-140), a call that comes first, or a sandbox the pass brings
+/// back, can make the pass do less.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Due {
+    pub stop: usize,
+    pub cut: usize,
+    pub delete: usize,
+}
+
+pub(crate) fn due(app: &App, cfg: &Config, now: i64) -> Due {
+    let mut d = Due::default();
+    for row in rows(app, "status = 'running'", []) {
+        if stops(app, cfg, &row, now) {
+            d.stop += 1;
+        } else if cut_due(cfg, &row, now) {
+            d.cut += 1;
+        }
+    }
+    d.delete = rows(app, "persistent = 1 AND status IN ('running', 'stopped')", []).iter().filter(|row| deletes(cfg, row, now)).count();
+    d
+}
+
 /// The client's own idle stop threshold, else the sweep's. A client no longer
 /// in config gets the sweep's; `<= 0` disables idle stop for that sandbox.
 fn eff_idle(cfg: &Config, row: &Row) -> i64 {
@@ -1244,8 +1295,7 @@ async fn running(app: &Arc<App>, cfg: &Arc<Config>, now: i64, answered: &HashSet
     // as it was, and stopped as before.
     looks(app, cfg, now, &running, answered).await;
     for row in running {
-        let idle_secs = eff_idle(cfg, &row);
-        let idle = idle_secs > 0 && now - row.last_used >= idle_secs;
+        let idle = idle_due(cfg, &row, now);
         let warn_at = eff_open(cfg, &row) - s.network_warn_secs;
         if !idle && row.net_since.is_none_or(|t| now - t < warn_at) && named_due(&row, now, s.network_warn_secs).is_empty() {
             continue;
@@ -1264,9 +1314,8 @@ async fn running(app: &Arc<App>, cfg: &Arc<Config>, now: i64, answered: &HashSet
         if !still_in_force(app, cfg) {
             continue;
         }
-        let idle_secs = eff_idle(cfg, &row);
         let idle = now - row.last_used;
-        if idle_secs > 0 && idle >= idle_secs && !busy(app, &row) {
+        if stops(app, cfg, &row, now) {
             // The notice says the row's word: `idle`, unless the runner's answer names an end of
             // the guest's own (a crash whose end it took up), which is then the word.
             if let Some(word) = app.stop_row(&row, end::IDLE, Some(stopped::IDLE)).await {
@@ -1291,7 +1340,7 @@ async fn running(app: &Arc<App>, cfg: &Arc<Config>, now: i64, answered: &HashSet
         // The named grants that hold at `default`'s end: what is left once it is cut.
         let at_end = (since + limit) * 1000;
         let named = !crate::net_grants::live(cfg, &row.client, row.revoked, &grants, at_end).is_empty();
-        if open >= limit {
+        if cut_due(cfg, &row, now) {
             let before = crate::net_grants::now(cfg, &row);
             let rest = crate::net_grants::with(cfg, &row, "deny-all", None, &grants, crate::now_ms());
             // The proxy's list is the policy: swapped to what the named grants leave, no readback.
@@ -1481,17 +1530,13 @@ async fn persistent(app: &Arc<App>, cfg: &Arc<Config>, now: i64, returned: &Hash
             continue;
         }
         let due = delete_due(cfg, &row, now);
-        if due.is_some_and(|due| now >= due) && !returned.contains(&row.id) {
+        if deletes(cfg, &row, now) && !returned.contains(&row.id) {
             // Only if it is still due once any call on it has finished.
             let Some((_held, row)) = hold(app, &row).await else {
                 continue;
             };
             let unused = now - row.last_used;
-            let kept = matches!(row.status.as_str(), "running" | "stopped");
-            if kept
-                && !row.held
-                && delete_due(cfg, &row, now).is_some_and(|due| now >= due)
-                && app.delete_row(&row, end::DELETE).await.is_ok()
+            if deletes(cfg, &row, now) && app.delete_row(&row, end::DELETE).await.is_ok()
             {
                 act(app, "persistent_delete");
                 let body = json!({"type": "done", "action": "delete", "sandbox": row.name,

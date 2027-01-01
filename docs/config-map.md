@@ -148,7 +148,8 @@ when it does not. A refusal's code and status are the client's (SPEC.md,
 |---|---|---|
 | `User=hostside` | runner.toml `listen.uid`; the owner in `/etc/tmpfiles.d/hostside-clients.conf`'s client lines. | runner.toml's row: `broker_upstream` (502). |
 | `ExecStart=… --config /etc/hostside/config.toml` | where config.toml is. | The start stops with `<path>: No such file or directory (os error 2)`. |
-| `StateDirectory=hostside` | config.toml `db_path`'s directory. | config.toml's row. |
+| `ExecReload=+… --reload --config /etc/hostside/config.toml --pid $MAINPID` | the same path as `ExecStart=`. | `systemctl reload` refuses and signals nothing: the broker reads another file. |
+| `StateDirectory=hostside` | config.toml `db_path`'s directory, where the broker also writes `in-force.json` and `in-force.lock`. | config.toml's row. |
 | `ReadWritePaths=/run/hostside` | hostside.tmpfiles.conf's `/run/hostside` line. | That line's row. |
 | `IPAddressAllow=localhost`, `RestrictAddressFamilies=AF_UNIX AF_INET` | config.toml `metrics_listen`, an IPv4 loopback address. | config.toml's row. |
 | `After=hostside-runner.service`, `Wants=hostside-runner.service` | ordering alone. | A broker up before the runner serves; each call dials the runner anew, and until it answers a create is `broker_upstream` (502). |

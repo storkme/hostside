@@ -1,7 +1,9 @@
 # 0020: Change the broker's config without a restart
 
-Status: accepted by the owner, 2026-12-30, with all six recommendations. HS-355. Recommendation 5 is
-built first, by itself; the reload comes after the 0.8.0 release.
+Status: built. Accepted by the owner, 2026-12-30, with all six recommendations. HS-355.
+Recommendation 5 was built first, by itself; the swap and then the reload came after the 0.8.0
+release (docs/config-cookbook.md, *Changing the config without a restart*; SPEC.md, *Changing the
+config*). Recommendation 6, adding a client without a restart, is not built.
 
 ## The problem
 

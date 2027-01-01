@@ -52,6 +52,96 @@ is the host's to say), so with a `conf_dir` in the gateway's file the gateway's 
 
 Off the host only the files named are read: a file whose flag (`--broker`, `--runner`, `--gateway`) is not given is not read at all, whatever is at its installed path, and a note says so and names the flag that would give it, counted among the notes that said what was not checked. With none of the three flags there is nothing to check: exit 2. Without the broker's file the files are not compared. The last line names each file that was not checked at all, whether it was not given, was given and is not there, or is the gateway's file with a `conf_dir` and no `--gateway-conf-dir`, before the `partial` clause: `hostside-check: no errors, no warnings; 1 note said what was not checked; not checked at all: the gateway's file; partial (--off-host): …`.
 
+## Changing the config without a restart
+
+Edit `/etc/hostside/config.toml`, then:
+
+```sh
+sudo /opt/hostside/hostsided --reload   # the answer at the terminal
+sudo systemctl reload hostsided         # the same, by the unit's ExecReload=
+```
+
+`systemctl reload` prints no answer, only that it failed when it did: the
+answer is then in the service's log, `journalctl -u hostsided`. At the
+terminal you see it at once.
+
+`hostsided --reload [--config PATH] [--pid PID]` checks the whole file as
+`--check-config` does. A file with a problem is refused there, with the same
+lines, and the broker is not asked. A good file is sent on: SIGHUP to the
+broker, which reads the file again, checks it again, and compares it with
+what is in force. `--reload` prints the answer and exits 0 when the file is in
+force, 1 when it is not:
+
+```
+hostsided: /etc/hostside/config.toml is in force (generation 2, sha256 3dc3…)
+hostsided:   sweep.idle_secs: 600 -> 300
+hostsided:   profiles.web: hosts added c.example; removed b.example
+hostsided:   the next sweep, by this file: stops 2, deletes 0, cuts the network of 1 (by the file before: 0, 0, 0)
+hostsided:   1 running without named network grants keep a host this file no longer gives, until their next change of network, resume or end of window
+hostsided:   named network grants: new hosts sent to 3 running
+hostsided:   5 running, no open call cut
+```
+
+**A reload does to a running sandbox what a restart on the same file does,
+and cuts no open call**: a shell, an upload, a command's output and a create
+waiting for room go on. Read the "next sweep" line before you walk away: a
+shorter `idle_secs` or `persistent_unused_secs` can stop or delete sandboxes
+at the next pass.
+
+| you change | a sandbox that exists already |
+|---|---|
+| a profile's `open_secs`, or `network_open_secs` | goes by the new time from the next sweep. A shorter one can close its network then |
+| `idle_secs`, `persistent_unused_secs`, `evictable` | goes by the new value from the next sweep. A shorter time can stop or delete it then |
+| a profile's hosts, or a client's profiles | with named network grants: gets the new hosts at once. Without: keeps its hosts until its next change of network, its resume, or the end of its window |
+| a client's `grants` | keeps those it holds until its next change of grants, one's timed end, or its resume |
+| `timeout_max_ms`, `extend_max_ms` | keeps the end it has. Its next extend, resume and command go by the new limit |
+| a budget, or `[limits]` | is not ended or slowed. Its next call goes by the new numbers |
+
+Taking a host out of a profile does not close it on a sandbox without named
+grants: `hostsided control revoke` does, but it closes the sandbox's whole
+network and takes all its grants, for good.
+
+**Whole or nothing.** These need a restart, which cuts every open call:
+`db_path`, `metrics_listen`, `[runners]`, `[control]`,
+`secret_patterns_extra`, `sweep.interval_secs`, adding or removing a client,
+and a client's `listen` and `runner`. A file that changes one of them is
+refused whole, each such key named with why, and nothing changes:
+
+```
+hostsided: runners.host1.socket: changed, needs a restart (the broker's way to each runner is made at the start); a restart cuts every open call
+hostsided: /etc/hostside/config.toml: refused, nothing changed (sweep.idle_secs: 600 -> 200 not applied either); in force: generation 2 (sha256 3dc3…)
+```
+
+**What is said, and where.** The answer names clients, profiles and hosts,
+and the values of plain limits (numbers, `true`/`false`); of anything else
+(a grant's scope, a path) it says `changed`. The broker's own log lines
+have the keys' names alone; `systemctl reload` puts the whole answer in the
+same log. A file that does not parse is answered with the line at fault, as
+`--check-config` and a start do, whatever that line holds. Each reload that applies writes a `config` row in the audit
+(`hostsided audit --kind config`): the old and the new sha256 and the keys
+that changed. A start on other bytes than the last row's writes one too,
+without keys. A refused reload writes none.
+
+**What is in force** is in `/var/lib/hostside/in-force.json` (beside
+`db_path`), 0600, the broker's user's: `pid`, `started`, `boot`,
+`generation`, `path`, `sha256`, `since_ms`, `attempts`, and `last`, what the
+last reload came to. Beside it, `in-force.lock`: the broker holds it for its
+whole life. `--reload` signals only a broker that holds the lock, whose
+record is in a directory only root and the broker's user can write, open to
+nobody else, and names a process of the broker's user that started when the
+record says; else it names what it refused and signals nothing. A broker
+older than `--reload` writes no record, and is never signalled: it would end
+at SIGHUP.
+
+**SIGHUP** never ends the broker: `systemctl kill -s HUP hostsided` is a
+reload. One in the first moments of a start is lost; `--reload` says the
+broker is still starting. Reloads run one at a time. `--reload` waits 30 s
+at most; the broker waits 10 s at most for the new hosts to reach sandboxes
+with named grants, and says how many are still to come (busy, starting, or
+on a runner that does not answer): it goes on trying after. One runner that
+hangs, rather than refusing, can hold up the others' by three minutes. On a Mac,
+`--reload` is not built yet: restart the broker.
+
 ## Private connection audit (HS-111)
 
 `audit_connections = true` under `[clients.<name>]` enables bounded private

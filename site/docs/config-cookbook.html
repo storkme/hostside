@@ -135,6 +135,72 @@ flag, is still owed before anything starts there. The gateway's
 <code>conf_dir</code> is not read, here or not (what a directory of this machine holds
 is the host's to say), so with a <code>conf_dir</code> in the gateway's file the gateway's file is not checked at all (its own rules, the grants against its menu and the capability sockets; one note says so, and the last line counts it among the notes that said what was not checked); with no <code>conf_dir</code> the menu is whole and everything is judged as on the host. To check a gateway file that has a <code>conf_dir</code>, copy its fragments to this machine and name the directory: <code>--off-host --gateway-conf-dir DIR</code> reads the fragments from <code>DIR</code> in place of the directory the file names, chooses and folds them in as the gateway does (the <code>.toml</code> files, in the order of their names; a name defined twice is an error), and then checks the file whole, with every grant judged against the menu the fragments complete. Their owner and mode are not looked at, and a note says so. It is an error if the file names no <code>conf_dir</code> or <code>DIR</code> cannot be read, and it is refused without <code>--off-host</code>, where the file's own <code>conf_dir</code> is what is read. <code>--off-host</code> is refused beside <code>--tmpfiles</code> and <code>--gateway-user</code>, exit 2.</p>
 <p>Off the host only the files named are read: a file whose flag (<code>--broker</code>, <code>--runner</code>, <code>--gateway</code>) is not given is not read at all, whatever is at its installed path, and a note says so and names the flag that would give it, counted among the notes that said what was not checked. With none of the three flags there is nothing to check: exit 2. Without the broker's file the files are not compared. The last line names each file that was not checked at all, whether it was not given, was given and is not there, or is the gateway's file with a <code>conf_dir</code> and no <code>--gateway-conf-dir</code>, before the <code>partial</code> clause: <code>hostside-check: no errors, no warnings; 1 note said what was not checked; not checked at all: the gateway's file; partial (--off-host): …</code>.</p>
+<h2 id="changing-the-config-without-a-restart">Changing the config without a restart</h2>
+<p>Edit <code>/etc/hostside/config.toml</code>, then:</p>
+<pre tabindex="0"><code class="language-sh">sudo /opt/hostside/hostsided --reload   <span class="hl-comment"># the answer at the terminal</span>
+sudo systemctl reload hostsided         <span class="hl-comment"># the same, by the unit's ExecReload=</span>
+</code></pre>
+<p><code>systemctl reload</code> prints no answer, only that it failed when it did: the
+answer is then in the service's log, <code>journalctl -u hostsided</code>. At the
+terminal you see it at once.</p>
+<p><code>hostsided --reload [--config PATH] [--pid PID]</code> checks the whole file as
+<code>--check-config</code> does. A file with a problem is refused there, with the same
+lines, and the broker is not asked. A good file is sent on: SIGHUP to the
+broker, which reads the file again, checks it again, and compares it with
+what is in force. <code>--reload</code> prints the answer and exits 0 when the file is in
+force, 1 when it is not:</p>
+<pre tabindex="0"><code>hostsided: /etc/hostside/config.toml is in force (generation 2, sha256 3dc3…)
+hostsided:   sweep.idle_secs: 600 -&gt; 300
+hostsided:   profiles.web: hosts added c.example; removed b.example
+hostsided:   the next sweep, by this file: stops 2, deletes 0, cuts the network of 1 (by the file before: 0, 0, 0)
+hostsided:   1 running without named network grants keep a host this file no longer gives, until their next change of network, resume or end of window
+hostsided:   named network grants: new hosts sent to 3 running
+hostsided:   5 running, no open call cut
+</code></pre>
+<p><strong>A reload does to a running sandbox what a restart on the same file does,
+and cuts no open call</strong>: a shell, an upload, a command's output and a create
+waiting for room go on. Read the "next sweep" line before you walk away: a
+shorter <code>idle_secs</code> or <code>persistent_unused_secs</code> can stop or delete sandboxes
+at the next pass.</p>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>you change</th><th>a sandbox that exists already</th></tr></thead><tbody><tr><td>a profile's <code>open_secs</code>, or <code>network_open_secs</code></td><td>goes by the new time from the next sweep. A shorter one can close its network then</td></tr><tr><td><code>idle_secs</code>, <code>persistent_unused_secs</code>, <code>evictable</code></td><td>goes by the new value from the next sweep. A shorter time can stop or delete it then</td></tr><tr><td>a profile's hosts, or a client's profiles</td><td>with named network grants: gets the new hosts at once. Without: keeps its hosts until its next change of network, its resume, or the end of its window</td></tr><tr><td>a client's <code>grants</code></td><td>keeps those it holds until its next change of grants, one's timed end, or its resume</td></tr><tr><td><code>timeout_max_ms</code>, <code>extend_max_ms</code></td><td>keeps the end it has. Its next extend, resume and command go by the new limit</td></tr><tr><td>a budget, or <code>[limits]</code></td><td>is not ended or slowed. Its next call goes by the new numbers</td></tr></tbody></table></div>
+<p>Taking a host out of a profile does not close it on a sandbox without named
+grants: <code>hostsided control revoke</code> does, but it closes the sandbox's whole
+network and takes all its grants, for good.</p>
+<p><strong>Whole or nothing.</strong> These need a restart, which cuts every open call:
+<code>db_path</code>, <code>metrics_listen</code>, <code>[runners]</code>, <code>[control]</code>,
+<code>secret_patterns_extra</code>, <code>sweep.interval_secs</code>, adding or removing a client,
+and a client's <code>listen</code> and <code>runner</code>. A file that changes one of them is
+refused whole, each such key named with why, and nothing changes:</p>
+<pre tabindex="0"><code>hostsided: runners.host1.socket: changed, needs a restart (the broker's way to each runner is made at the start); a restart cuts every open call
+hostsided: /etc/hostside/config.toml: refused, nothing changed (sweep.idle_secs: 600 -&gt; 200 not applied either); in force: generation 2 (sha256 3dc3…)
+</code></pre>
+<p><strong>What is said, and where.</strong> The answer names clients, profiles and hosts,
+and the values of plain limits (numbers, <code>true</code>/<code>false</code>); of anything else
+(a grant's scope, a path) it says <code>changed</code>. The broker's own log lines
+have the keys' names alone; <code>systemctl reload</code> puts the whole answer in the
+same log. A file that does not parse is answered with the line at fault, as
+<code>--check-config</code> and a start do, whatever that line holds. Each reload that applies writes a <code>config</code> row in the audit
+(<code>hostsided audit --kind config</code>): the old and the new sha256 and the keys
+that changed. A start on other bytes than the last row's writes one too,
+without keys. A refused reload writes none.</p>
+<p><strong>What is in force</strong> is in <code>/var/lib/hostside/in-force.json</code> (beside
+<code>db_path</code>), 0600, the broker's user's: <code>pid</code>, <code>started</code>, <code>boot</code>,
+<code>generation</code>, <code>path</code>, <code>sha256</code>, <code>since_ms</code>, <code>attempts</code>, and <code>last</code>, what the
+last reload came to. Beside it, <code>in-force.lock</code>: the broker holds it for its
+whole life. <code>--reload</code> signals only a broker that holds the lock, whose
+record is in a directory only root and the broker's user can write, open to
+nobody else, and names a process of the broker's user that started when the
+record says; else it names what it refused and signals nothing. A broker
+older than <code>--reload</code> writes no record, and is never signalled: it would end
+at SIGHUP.</p>
+<p><strong>SIGHUP</strong> never ends the broker: <code>systemctl kill -s HUP hostsided</code> is a
+reload. One in the first moments of a start is lost; <code>--reload</code> says the
+broker is still starting. Reloads run one at a time. <code>--reload</code> waits 30 s
+at most; the broker waits 10 s at most for the new hosts to reach sandboxes
+with named grants, and says how many are still to come (busy, starting, or
+on a runner that does not answer): it goes on trying after. One runner that
+hangs, rather than refusing, can hold up the others' by three minutes. On a Mac,
+<code>--reload</code> is not built yet: restart the broker.</p>
 <h2 id="private-connection-audit-hs-111">Private connection audit (HS-111)</h2>
 <p><code>audit_connections = true</code> under <code>[clients.&lt;name&gt;]</code> enables bounded private
 egress connection rows for that client's new sessions. It defaults to false.
@@ -425,6 +491,7 @@ sudo systemctl restart hostsided
   <aside class="toc" aria-label="On this page">
 <h2>On this page</h2>
 <ul>
+<li class="toc-2"><a href="#changing-the-config-without-a-restart">Changing the config without a restart</a></li>
 <li class="toc-2"><a href="#private-connection-audit-hs-111">Private connection audit (HS-111)</a></li>
 <li class="toc-2"><a href="#1-one-client-that-only-runs-commands">1. One client that only runs commands</a></li>
 <li class="toc-2"><a href="#2-dependency-installs">2. Dependency installs</a></li>

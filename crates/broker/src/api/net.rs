@@ -255,7 +255,7 @@ pub(crate) async fn send_network(app: &App, cfg: &Config, row: &Row) -> Result<(
         return Ok(());
     }
     let to = net_grants::now(cfg, row).union;
-    match swap_network(app, cfg, row, &to, Change::End, "the broker's start", None, |_| Ok(())).await {
+    match swap_network(app, cfg, row, &to, Change::End, "the config in force (a start or a reload)", None, |_| Ok(())).await {
         Err(f) if !is_down(app, row, &f).await => Err(f.error),
         _ => Ok(()),
     }

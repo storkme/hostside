@@ -50,7 +50,11 @@ pub mod kind {
     /// A named network grant given, withdrawn or ended (proposal 0019; `action` says which).
     pub const NETWORK_GRANT: &str = "network_grant";
 
-    pub const ALL: [&str; 21] = [
+    /// A config put in force (proposal 0020): by a reload, or by a start on other bytes than the
+    /// last row's (`by` says which). Its client is `reload::AUDIT_CLIENT`.
+    pub const CONFIG: &str = "config";
+
+    pub const ALL: [&str; 22] = [
         COMMAND,
         FILES_PUT,
         FILES_GET,
@@ -72,6 +76,7 @@ pub mod kind {
         CONNECTION_TOTAL,
         DRAIN,
         NETWORK_GRANT,
+        CONFIG,
     ];
 }
 

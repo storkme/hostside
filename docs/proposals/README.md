@@ -21,7 +21,7 @@ before any download.
 (2026-12-30); its first stage is being built.
 
 [0020, Change the broker's config without a restart](0020-reload-the-brokers-config.md) is
-accepted (2026-12-30); the reload is not built yet.
+built (2026-12-30; the reload, 2027-01-01), but for adding a client, which still needs a restart.
 
 Proposals 0001 and 0002 are not published here. Later documents cite some of
 their ids, so the definitions are carried below, condensed. Stable ids, and

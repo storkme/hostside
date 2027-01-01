@@ -5075,6 +5075,7 @@ logs, a console, network counts), kills and notices are not kept:
 | `environment_put` | an environment `PUT` (*Environments*), its row's `sandbox` the sandbox it took: `environment` (the name), `build` (the new one), `replaced` (the build it replaced, absent when it made one), `from` (`{"name", "build"}`, when it has one), `recipe: true` when the body gave a digest (never the digest); `allow`, the defaults' names, when they have any (*since HS-158*); `widened: true` for defaults wider than its sandbox from a trusted client with no `widen`; a refused one is kept as any refusal is (below): `{"refused": "<code>"}`, its `sandbox` the one the body named only when a sandbox of that name is the caller's |
 | `network_grant` | a named network grant given, withdrawn or ended (*Network grants*): `grant` (its name), `action` (`given`, `withdrawn` or `ended`), its hosts by the key rule, `until` (a time or `"withdrawn"`; none for `default` withdrawn), and `replaced: true` for a grant sent again |
 | `drain` | the operator's drain switch turned on, replaced or off (*Draining a host*); its client is `(control)` and its `sandbox` null: `by: "control"`, `on` (true or false), `since`, `until` (RFC 3339), `reason` (text or null), and `for_secs` and `replaced: true` where they apply. A switch that ran out by itself writes no row |
+| `config` | a config put in force (*Changing the config*); its client is `(config)` and its `sandbox` null: `by` (`reload` or `start`), `from` and `to` (the sha256 before, null when no row came before, and after), and `keys`, the names of the keys that changed, for a reload alone (across a restart they are not known). Each reload that applies writes one, a file with no key changed too; a start writes one when its bytes differ from the last row's `to`; a refused reload writes none |
 | `environment_delete` | an environment's delete, its row's `sandbox` null: `environment`, `build`; `by: "control"` for the operator's. A refused one of the client's is kept as any refusal is: `{"refused": "<code>"}`; one of the operator's that is refused writes none, as no refused control call does. The sweep's deletes (under disk pressure, or of an environment whose disk is gone) write none, as its deletes of sandboxes write none: its notice records it |
 
 - **Never kept**: command output, file contents, env values (their names
@@ -5416,6 +5417,41 @@ Each answer is `{"draining": bool, "since": text or null, "until": text or null,
 **To everyone.** `GET /v1/status` has a key `draining`, always there: `null` when the switch is off, else `{"since", "until", "reason"}` (`reason` `null` when none was given), the same times. `hostside status` prints a `draining` line while it is on. The gauge `hostside_draining` is 1 while the switch is on and 0 otherwise, read when `/metrics` is, from the same time the refusals are judged by.
 
 **The operator's command** is `hostside drain [--for DURATION] [--reason TEXT] [--wait]` and `hostside drain --off` (docs/cli.md, *drain*). It speaks to the control socket, from `--sock`, else `$HOSTSIDE_CONTROL_SOCK`, and never `$HOSTSIDE_SOCK`. With `--wait` it exits 0 only on an answer with `draining: true` and `running: 0`; an answer of `draining: false` first (the time ran out, or someone turned it off) is exit 1, whatever runs; a `running` of `null` is not known, so it keeps waiting, says so once, and names nothing; and if the switch ends with it, that is exit 1.
+
+## Changing the config
+
+A reload (`hostsided --reload`, which `systemctl reload hostsided` runs; docs/config-cookbook.md,
+*Changing the config without a restart*) puts the file in force in the running broker. **It does
+to a running sandbox what a restart on the same file does, and cuts no open call.** So what a
+changed config does to what runs is one set of rules, a restart's:
+
+| you change | a sandbox that exists already |
+|---|---|
+| a profile's `open_secs`, or `network_open_secs` | goes by the new time from the next sweep (*The network clock and profile limits*). A shorter one can close its network then |
+| `idle_secs`, `persistent_unused_secs`, `evictable` | goes by the new value from the next sweep. A shorter time can stop or delete it then (a delete for time only once its warning has stood, *Persistence and reminders*) |
+| a profile's hosts, or a client's profiles | with named network grants: gets the new hosts at once (*Network grants*). Without: keeps its hosts until its next change of network, its resume, or the end of its window |
+| a client's `grants` | keeps those it holds until its next change of grants, one's timed end, or its resume; those go by the new list |
+| `timeout_max_ms`, `extend_max_ms` | keeps the end it has. Its next extend, resume and command go by the new limit |
+| a budget, or `[limits]` | is not ended or slowed. Its next call goes by the new numbers |
+
+Every decision reads one whole version of the config. A call open at the swap goes on under
+the version it began with; the next call, a queued call at its turn and the sweep's next pass
+read the new one. `long_calls_max` and a client's upload places are resized: a smaller number
+cuts no call, and new ones are refused, or wait, until enough have ended. Running sandboxes with
+named network grants are sent their network by the new version as at a start: under each one's
+lock, after any call that read the old version under it, a create booting on the old hosts
+included. A runner that refuses leaves the rest served, and is tried again; one that hangs holds
+up the rest until the call to it times out (three minutes).
+
+**Needs a restart**, which cuts every open call: `db_path`, `metrics_listen`, `[runners]`,
+`[control]`, `secret_patterns_extra`, `sweep.interval_secs`, adding or removing a client, and a
+client's `listen` and `runner`. A reload refuses a file that changes any of them, whole: nothing
+changes, and each such key is named with why. So is a file with any problem `--check-config`
+would find. Either the file on disk is in force, or the reload has said it is not.
+
+What is in force is `in-force.json` beside `db_path` (0600): the sha256 of the bytes, when they
+took effect, and what the last reload came to. Each reload that applies writes a `config` row in
+the audit (*The audit*); so does a start on other bytes than the last row's.
 
 ## Metrics
 

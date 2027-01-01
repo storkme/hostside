@@ -446,6 +446,16 @@ fn what_base(r: &AuditRow) -> String {
             out + " (by control)"
         }
         kind::DRAIN => format!("drain off (by control), it was until {}", text(&d["until"])),
+        kind::CONFIG => {
+            let short = |v: &Value| v.as_str().map_or_else(|| "none".to_string(), |s| clean(&s.chars().take(12).collect::<String>()));
+            let mut out = format!("config {} -> {} (by {})", short(&d["from"]), short(&d["to"]), text(&d["by"]));
+            match d.get("keys").and_then(Value::as_array) {
+                Some(keys) if keys.is_empty() => out += ", no key changed",
+                Some(_) => out += &format!(", keys {}", names(&d["keys"])),
+                None => {}
+            }
+            out
+        }
         kind::ENVIRONMENT_PUT => {
             let mut out = format!("environment {} build {}", text(&d["environment"]), text(&d["build"]));
             if let Some(old) = d.get("replaced") {

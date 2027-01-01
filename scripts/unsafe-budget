@@ -8,4 +8,5 @@
 # 467: every child of the runner sets its own `oom_score_adj` to 0 before its exec (`reset_oom_score_adj`), cp's `pre_exec` too.
 # 469: the runner ignores SIGHUP from its first line until it catches it (`signal`), and `hostside-runner --reload` sends it (`kill`).
 # 470: the guest agent slews the guest's clock to the host's (`adjtimex`).
-470
+# 474: the broker's reload: it ignores SIGHUP from its first line (`signal`), and `hostsided --reload` sends it through a pidfd (`pidfd_open`, the fd's ownership, `pidfd_send_signal`).
+474

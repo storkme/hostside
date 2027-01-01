@@ -13,6 +13,7 @@ pub mod agent;
 pub(crate) mod api;
 pub mod audit;
 pub mod config;
+pub mod config_diff;
 pub mod control;
 mod db;
 pub mod drain;
@@ -23,6 +24,7 @@ pub mod net_grants;
 pub mod sandbox_limits;
 mod metrics;
 pub mod profiles;
+pub mod reload;
 pub mod rules;
 pub mod runner;
 pub mod sweep;
@@ -160,6 +162,13 @@ pub struct App {
     /// again and goes.
     cmd_ended: Notify,
     grant_due: Notify,
+    /// The rows the grant timer is still to send the network the config in force gives them
+    /// (`grant_time`): at the start, every row that ran with named network grants, and after a
+    /// swap the rows it may have reached on the old version (`put_in_force`). `None` before the
+    /// timer's first pass.
+    net_unsent: Mutex<Option<HashSet<i64>>>,
+    /// How many of those rows the timer has sent their network to, since the start.
+    net_sent: std::sync::atomic::AtomicU64,
     /// The commands whose end is being asked for after a SIGKILL (`kill_sent`), by sandbox
     /// and id: one asking each.
     ends_due: Mutex<HashSet<(i64, String)>>,
@@ -381,6 +390,8 @@ impl App {
             watchers: Default::default(),
             cmd_ended: Notify::new(),
             grant_due: Notify::new(),
+            net_unsent: Mutex::new(None),
+            net_sent: std::sync::atomic::AtomicU64::new(0),
             ends_due: Mutex::new(HashSet::new()),
             plain_kills: Default::default(),
             starting: Default::default(),
@@ -440,12 +451,26 @@ impl App {
     /// the listeners, `secret_patterns_extra` and the sweep's interval stay as `start` made them
     /// whatever `new` says. `new` must have every client the broker started with, and no other:
     /// a listener's calls look their client up in the config in force.
-    // Reached by the tests' hook alone until the reload calls it.
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
-    pub(crate) fn put_in_force(&self, new: Config) {
+    ///
+    /// What a start does with named network grants, done again (`grant_time`): the grant timer
+    /// sends each running sandbox that has them its network by the new version, under its lock,
+    /// at once. The rows it is given, returned: every row running or starting after the swap (a
+    /// create admitted on the old version boots on its hosts while it holds its row's lock), and
+    /// every row whose lock is held or waited for then (a call that read the old version under
+    /// the lock, a profile change or a resume, writes after the swap). Under its lock the timer
+    /// sends only to a row running with named grants, and forgets the rest.
+    pub(crate) fn put_in_force(&self, new: Config) -> HashSet<i64> {
         let new = Arc::new(new);
         let _turn = self.swapping.lock().unwrap_or_else(|e| e.into_inner());
         self.in_force.set(Arc::clone(&new));
+        // After the swap: whoever holds a lock now may have read the old version; whoever takes
+        // one later reads the new.
+        let mut resend: HashSet<i64> = self.locks.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, m)| Arc::strong_count(m) > 1).map(|(id, _)| *id).collect();
+        match self.db().rows("status IN ('running', 'starting')", rusqlite::params![]) {
+            Ok(rows) => resend.extend(rows.iter().map(|r| r.id)),
+            Err(e) => error!(error = %e, "the rows to send the new hosts to were not read; those with named network grants keep theirs until their next change"),
+        }
+        self.net_unsent.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).extend(resend.iter().copied());
         for (name, a) in &new.clients {
             if let Some(p) = self.long.get(name) {
                 p.resize(a.long_calls_max);
@@ -464,6 +489,22 @@ impl App {
         // again by it: a higher limit may have made room.
         self.grant_due.notify_one();
         self.waiting.wake_heads();
+        resend
+    }
+
+    /// Row `id` was sent its network by `cfg`: it is no longer to be sent, if `cfg` is still the
+    /// version in force. A swap that came during the send gave the row to the timer again, for its
+    /// own hosts, and that stays. Judged under the swap's turn, so a swap is either seen here or
+    /// adds the row after this.
+    pub(crate) fn net_sent_by(&self, cfg: &Arc<Config>, id: i64) -> bool {
+        let _turn = self.swapping.lock().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(cfg, &self.cfg()) {
+            return false;
+        }
+        if let Some(u) = self.net_unsent.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            u.remove(&id);
+        }
+        true
     }
 
     /// For the tests: `put_in_force`.
@@ -471,6 +512,21 @@ impl App {
     #[doc(hidden)]
     pub fn put_in_force_for_tests(&self, new: Config) {
         self.put_in_force(new);
+    }
+
+    /// Of `rows`, those the grant timer is still to send their network to.
+    pub(crate) fn net_unsent_of(&self, rows: &HashSet<i64>) -> Vec<i64> {
+        self.net_unsent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |u| rows.intersection(u).copied().collect())
+    }
+
+    /// Whether somebody holds or waits for row `id`'s lock now.
+    pub(crate) fn is_locked(&self, id: i64) -> bool {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|m| Arc::strong_count(m) > 1)
+    }
+
+    /// How many sandboxes the grant timer has sent their network to since the start.
+    pub(crate) fn net_sent(&self) -> u64 {
+        self.net_sent.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A client's places for an upload's body.

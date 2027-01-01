@@ -32,7 +32,9 @@ descriptor given to the two programs it starts, and the `kill` of a build that h
 and, killed outright itself, through a guard that holds the VM's pidfd;
 469 with the runner's reload: it ignores SIGHUP from its first line (`signal`), and
 `hostside-runner --reload` sends it (`kill`);
-470 with the guest's clock, which its agent slews to the host's (`adjtimex`).*
+470 with the guest's clock, which its agent slews to the host's (`adjtimex`);
+474 with the broker's reload: it ignores SIGHUP from its first line (`signal`), and
+`hostsided --reload` sends it through a pidfd (`pidfd_open`, the fd's ownership, `pidfd_send_signal`).*
 
 `unsafe` is not a bug to be counted away here: this is a program that forks,
 execs, drops capabilities, pivots root, mounts and speaks vsock, and some of it

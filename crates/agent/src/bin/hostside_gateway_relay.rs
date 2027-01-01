@@ -164,14 +164,30 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
-    use std::sync::atomic::AtomicUsize;
 
-    fn temp_sock(name: &str) -> PathBuf {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("hostside-gateway-relay-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("cap.sock")
+    /// A socket's path in a directory of its own, removed when this is dropped.
+    struct Sock {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for Sock {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for Sock {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn temp_sock(name: &str) -> Sock {
+        let dir = tempfile::Builder::new().prefix(&format!("{name}-")).tempdir().unwrap();
+        let path = dir.path().join("cap.sock");
+        Sock { _dir: dir, path }
     }
 
     fn start(sock: &Path, max_conns: usize, idle: Duration) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {

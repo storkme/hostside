@@ -7,7 +7,6 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,16 +22,24 @@ fn is_root() -> bool {
     unsafe { libc::getuid() == 0 || libc::geteuid() == 0 }
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "hostside-gateway-front-bin-{name}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A test's own directory, removed when it is dropped, a failing test's too.
+struct TestDir(tempfile::TempDir);
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+fn temp_dir(name: &str) -> TestDir {
+    TestDir(tempfile::Builder::new().prefix(&format!("{name}-")).tempdir().unwrap())
 }
 
 fn spawn_with_fd3(listener: &StdUnixListener, front_sock: &std::path::Path) -> std::process::Child {
@@ -200,7 +207,6 @@ async fn binary_control_protocol_revoke_counters_and_shutdown() {
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0));
     srv.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -217,7 +223,6 @@ fn binary_refuses_bad_line_with_exit_2_and_missing_args_with_exit_1() {
         drop(listener);
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(1));
-        let _ = std::fs::remove_dir_all(&dir);
         return;
     }
 
@@ -251,5 +256,4 @@ fn binary_refuses_bad_line_with_exit_2_and_missing_args_with_exit_1() {
     let status2 = child2.wait().unwrap();
     assert_eq!(status2.code(), Some(0));
 
-    let _ = std::fs::remove_dir_all(&dir);
 }

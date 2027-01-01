@@ -356,7 +356,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::AtomicU64;
 
     fn read(raw: &[u8], limit: usize) -> Result<Response, String> {
         read_response(&mut Cursor::new(raw.to_vec()), false, limit)
@@ -485,10 +484,10 @@ mod tests {
         }
     }
 
-    fn serve_once(reply: impl FnOnce(&mut UnixStream) + Send + 'static) -> std::path::PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!("cmh-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        let _ = std::fs::remove_file(&path);
+    /// The socket's directory, which the test keeps for as long as it uses the socket, and the socket.
+    fn serve_once(reply: impl FnOnce(&mut UnixStream) + Send + 'static) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new().prefix("cmh-").tempdir().unwrap();
+        let path = dir.path().join("s");
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
@@ -496,7 +495,7 @@ mod tests {
             let _ = s.read(&mut b);
             reply(&mut s);
         });
-        path
+        (dir, path)
     }
 
     /// A clock that moves a second each time it is read.
@@ -514,7 +513,7 @@ mod tests {
     fn an_upstream_that_keeps_sending_is_given_up_on_at_the_overall_deadline() {
         // A body of a million bytes, a few at a time, so every read succeeds at once: only the
         // deadline (30 reads of a clock that moves a second a read) can end it.
-        let path = serve_once(|s| {
+        let (_dir, path) = serve_once(|s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
             for _ in 0..100_000 {
                 if s.write_all(b"x").is_err() || s.flush().is_err() {
@@ -528,25 +527,23 @@ mod tests {
         let why = r.broken.expect("a call over its deadline is broken");
         assert!(why.contains("given up on after") && why.contains("may still have happened upstream"), "{why}");
         assert!(r.body.len() < 1_000_000);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_deadline_already_spent_gives_up_before_reading_an_answer_that_is_there() {
-        let path = serve_once(|s| {
+        let (_dir, path) = serve_once(|s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         });
         let req = Request { method: "GET", target: "/x", body: None };
         let e = send(&path, &req, 100, Duration::from_secs(5), Duration::ZERO).unwrap_err();
         assert!(e.contains("given up on after 0 s"), "{e}");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_request_body_written_past_the_deadline_is_given_up_on_too() {
         // The peer reads all it is sent, at once; only the clock (a second a piece written) can end a
         // 16 MiB body written in 64 KiB pieces against a 30 s deadline.
-        let path = serve_once(|s| {
+        let (_dir, path) = serve_once(|s| {
             let mut b = vec![0u8; 1 << 16];
             while s.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
         });
@@ -554,6 +551,5 @@ mod tests {
         let req = Request { method: "POST", target: "/x", body: Some(&body) };
         let e = send_with_clock(&path, &req, 100, Duration::from_secs(3700), Duration::from_secs(30), stepping()).unwrap_err();
         assert!(e.contains("given up on after") && e.contains("may still have happened upstream"), "{e}");
-        let _ = std::fs::remove_file(&path);
     }
 }

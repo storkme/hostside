@@ -520,7 +520,8 @@ mod tests {
 
     #[test]
     fn refuses_symlink_collapse_and_duplicates() {
-        let base = std::env::temp_dir().join(format!("hostside-collapse-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let stage = base.join("stage");
         std::fs::create_dir_all(&stage).unwrap();
         let outside = base.join("outside");
@@ -539,7 +540,6 @@ mod tests {
         assert!(extract(tar::Archive::new(bytes.as_slice()), &stage, user, false).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"unchanged");
         assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o600);
-        std::fs::remove_dir_all(base).unwrap();
         let bytes = tar_of(&[("a", b"", tar::EntryType::Regular, None), ("./a", b"", tar::EntryType::Regular, None)]);
         assert_eq!(validate_bytes(&bytes), Err(Refusal::Escape));
         let bytes = tar_of(&[("a", b"", tar::EntryType::Symlink, Some(b".")), ("d/x", b"", tar::EntryType::Symlink, Some(b"../a/../etc"))]);
@@ -548,7 +548,8 @@ mod tests {
 
     #[test]
     fn extract_refuses_a_planted_staging_symlink() {
-        let base = std::env::temp_dir().join(format!("hostside-planted-stage-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let stage = base.join("stage");
         let outside = base.join("outside");
         std::fs::create_dir_all(&stage).unwrap();
@@ -566,7 +567,6 @@ mod tests {
             assert_eq!(std::fs::read(outside.join("target")).unwrap(), b"untouched");
             assert_eq!(std::fs::metadata(outside.join("target")).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -592,7 +592,8 @@ mod tests {
             tar.finish().unwrap();
         }
         assert_eq!(validate_bytes(&bytes).unwrap(), Stats { files: 2, dirs: 4, symlinks: 0 });
-        let stage = std::env::temp_dir().join(format!("hostside-repeated-dirs-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let stage = _guard.path().join("d");
         std::fs::create_dir(&stage).unwrap();
         let user = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
         extract(tar::Archive::new(bytes.as_slice()), &stage, user, false).unwrap();
@@ -600,7 +601,6 @@ mod tests {
         assert_eq!(std::fs::metadata(stage.join("sub")).unwrap().permissions().mode() & 0o777, 0o711);
         assert_eq!(std::fs::read(stage.join("sub/one")).unwrap(), b"one");
         assert_eq!(std::fs::read(stage.join("sub/two")).unwrap(), b"two");
-        std::fs::remove_dir_all(stage).unwrap();
         for (first, second) in [
             (tar::EntryType::Regular, tar::EntryType::Regular),
             (tar::EntryType::Regular, tar::EntryType::Directory),
@@ -668,14 +668,14 @@ mod tests {
         let bytes = tar_of(&[("./.sb/foo", b"x", tar::EntryType::Regular, None)]);
         assert_eq!(validate(tar::Archive::new(bytes.as_slice()), true), Err(Refusal::Escape));
         assert_eq!(validate(tar::Archive::new(bytes.as_slice()), false).unwrap().files, 1);
-        let base = std::env::temp_dir().join(format!("hostside-reserved-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         std::fs::create_dir_all(&base).unwrap();
         let user = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
         assert!(extract(tar::Archive::new(bytes.as_slice()), &base, user, true).is_err());
         assert!(!base.join(".sb").exists());
         extract(tar::Archive::new(bytes.as_slice()), &base, user, false).unwrap();
         assert_eq!(std::fs::read(base.join(".sb/foo")).unwrap(), b"x");
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -773,7 +773,8 @@ mod tests {
             }
             builder.finish().unwrap();
         }
-        let stage = std::env::temp_dir().join(format!("hostside-many-dirs-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let stage = _guard.path().join("d");
         std::fs::create_dir(&stage).unwrap();
         let user = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
         assert_eq!(extract(tar::Archive::new(bytes.as_slice()), &stage, user, false).unwrap().dirs, 1152);
@@ -784,12 +785,12 @@ mod tests {
         assert_eq!(std::fs::metadata(stage.join("parent")).unwrap().permissions().mode() & 0o777, 0o400);
         std::fs::set_permissions(stage.join("parent"), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(std::fs::metadata(stage.join("parent/child")).unwrap().permissions().mode() & 0o777, 0o711);
-        std::fs::remove_dir_all(stage).unwrap();
     }
 
     #[test]
     fn extract_then_merge_into_a_tree() {
-        let base = std::env::temp_dir().join(format!("hostside-agent-test-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let work = base.join("work");
         let stage = base.join("stage");
         std::fs::create_dir_all(work.join("d/old")).unwrap();
@@ -811,7 +812,6 @@ mod tests {
         assert_eq!(std::fs::read(work.join("d/old/keep")).unwrap(), b"kept");
         assert_eq!(std::fs::read(work.join("top")).unwrap(), b"t");
         assert!(!stage.exists());
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     fn open(path: &Path) -> io::Result<OwnedFd> {
@@ -821,7 +821,8 @@ mod tests {
 
     #[test]
     fn a_symlink_in_the_way_is_replaced_not_followed() {
-        let base = std::env::temp_dir().join(format!("hostside-agent-test-{}-link", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let work = base.join("work");
         let stage = base.join("stage");
         let elsewhere = base.join("elsewhere");
@@ -835,7 +836,6 @@ mod tests {
         merge(&stage, open(&work).unwrap()).unwrap();
         assert!(work.join("d/x").is_file());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// A real `git archive` (HS-55), made by testdata/make-git-archive.sh: a pax global header
@@ -862,7 +862,8 @@ mod tests {
 
     #[test]
     fn a_git_archive_unpacks_as_its_tree_and_nothing_else() {
-        let base = std::env::temp_dir().join(format!("hostside-agent-test-{}-git", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let work = base.join("work");
         let stage = base.join("stage");
         std::fs::create_dir_all(&work).unwrap();
@@ -882,7 +883,6 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["README", "bin", "dir", "link"], "no pax_global_header or PaxHeader file");
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -902,7 +902,8 @@ mod tests {
                 ("b", b"b", tar::EntryType::Regular, None),
             ]);
             assert_eq!(validate_bytes(&bytes).unwrap(), Stats { files: 2, dirs: 0, symlinks: 1 }, "{out}");
-            let base = std::env::temp_dir().join(format!("hostside-agent-test-{}-g", std::process::id()));
+            let _guard = tempfile::tempdir().unwrap();
+            let base = _guard.path().join("d");
             let stage = base.join("stage");
             std::fs::create_dir_all(&stage).unwrap();
             let me = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
@@ -921,7 +922,6 @@ mod tests {
             if let Some(abs) = lands {
                 assert!(!Path::new(abs).exists(), "{out}");
             }
-            std::fs::remove_dir_all(base).unwrap();
         }
         // A `g` header does not make an entry after it acceptable: a bad one is still refused.
         let g = pax_record("comment", "0d4809f098aba14b4acc3590c997d441957734c2");

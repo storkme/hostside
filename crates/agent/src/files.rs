@@ -545,7 +545,8 @@ mod tests {
 
     #[test]
     fn fifo_is_refused_without_opening_it_for_reading() {
-        let dir = std::env::temp_dir().join(format!("hostside-fifo-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("fifo"), rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
         let (agent, mut host) = Stream::pair().unwrap();
@@ -568,7 +569,6 @@ mod tests {
             tx.send(result).unwrap();
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(libc::EINVAL));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -582,20 +582,21 @@ mod tests {
 
     #[test]
     fn staging_tar_replaces_a_stale_file_after_restart() {
-        let dir = std::env::temp_dir().join(format!("hostside-stage-stale-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("1.tar"), b"stale upload").unwrap();
         let stage = File::open(&dir).unwrap();
         let mut file = create_staging_tar(&stage, c"1.tar").unwrap();
         file.write_all(b"new upload").unwrap();
         assert_eq!(std::fs::read(dir.join("1.tar")).unwrap(), b"new upload");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn staging_tar_does_not_follow_a_planted_link() {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("hostside-stage-link-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("target");
         std::fs::write(&target, b"untouched").unwrap();
@@ -619,7 +620,6 @@ mod tests {
             let (mut archive, _) = open_archive(&mut file, &Format::Tar).unwrap();
             assert_eq!(archive.entries().unwrap().count(), 0);
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn judged(path: &str) -> Result<Vec<String>, &'static str> {
@@ -657,8 +657,8 @@ mod tests {
     fn what_an_upload_itself_caused_is_the_clients_and_a_fault_stays_one() {
         use std::io::Write;
         // A real unpack of a member whose name no filesystem holds (300 bytes in one component).
-        let dir = std::env::temp_dir().join(format!("hostside-files-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let mut tar_bytes = Vec::new();
         {
@@ -723,14 +723,14 @@ mod tests {
             assert_eq!(caused_by_the_upload(&io::Error::from_raw_os_error(n)).map(|c| c.0), Some(code::NOT_UNDER_WORK));
         }
         let _ = std::io::stdout().flush();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_fault_of_the_staging_tree_is_not_told_as_the_uploads() {
         // The staging root replaced by a regular file: ENOTDIR, an errno the upload's own faults
         // are told by, here of the agent's own tree, which no member's path caused.
-        let root = std::env::temp_dir().join(format!("hostside-staging-file-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let root = _guard.path().join("d");
         std::fs::write(&root, b"x").unwrap();
         let dst = std::fs::File::open("/").unwrap();
         let err = tarput::merge(&root, OwnedFd::from(dst)).unwrap_err();

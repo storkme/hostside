@@ -1570,7 +1570,8 @@ mod tests {
 
     #[test]
     fn bad_key_values_are_refused_without_the_value() {
-        let dir = std::env::temp_dir().join(format!("own-key-refusals-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let key = dir.join("key");
         fs::write(&key, "").unwrap();
@@ -1617,7 +1618,6 @@ mod tests {
                 expected
             );
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1633,7 +1633,8 @@ mod tests {
     }
     #[test]
     fn helper_file_is_read_once() {
-        let dir = std::env::temp_dir().join(format!("own-helper-cache-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("helpers.toml");
         fs::write(&path, "[helpers.test]\ncommand=['printf','first value']\n").unwrap();
@@ -1653,11 +1654,11 @@ mod tests {
             run_command("test", &run, Duration::from_secs(1)).unwrap(),
             b"first value"
         );
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn an_approval_asks_once_and_is_remembered_with_its_label() {
-        let dir = std::env::temp_dir().join(format!("own-approval-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let trust = dir.join("state/trusted-capabilities");
         let d = digest(b"a list");
@@ -1682,11 +1683,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&trust).unwrap(), remembered, "not written before remember()");
         pending.remember().unwrap();
         assert!(fs::read_to_string(&trust).unwrap().contains(&format!("{other} y ")));
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn trust_lines_escape_newlines_and_accept_spaces_but_ignore_malformed_lines() {
-        let dir = std::env::temp_dir().join(format!("own-trust-lines-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let trust = dir.join("state/trusted-capabilities");
         let d = digest(b"list");
@@ -1699,11 +1700,11 @@ mod tests {
         assert_eq!(Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap(), None);
         fs::write(&trust, format!("{d} 2026-01-01\n{d} label 2026-1-01\n")).unwrap();
         assert!(Approval { label: "z", digest: &d }.ask_with(None, false, &mut &b""[..], Some(&trust)).is_err(), "no label, or a malformed date: not remembered");
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_part_line_left_by_an_earlier_write_does_not_swallow_the_next_approval() {
-        let dir = std::env::temp_dir().join(format!("own-trust-part-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(dir.join("state")).unwrap();
         let trust = dir.join("state/trusted-capabilities");
         let (a, b) = (digest(b"one list"), digest(b"another"));
@@ -1720,12 +1721,12 @@ mod tests {
         for d in [&a, &b] {
             assert_eq!(Approval { label: "x", digest: d }.ask_with(None, false, &mut &b""[..], Some(&trust)).unwrap(), None);
         }
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn a_huge_key_file_is_refused_by_its_size_without_being_read_whole() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("own-key-huge-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let key = dir.join("key");
         // Sparse: 1 GiB that takes no disk; read whole it would take 1 GiB of memory.
@@ -1737,11 +1738,11 @@ mod tests {
         let err = own.select(&["c".to_string()]).unwrap().resolve(false, Duration::from_secs(5)).unwrap_err();
         assert!(err.contains("must supply 1 to 4096 bytes"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2), "read whole: {:?}", started.elapsed());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn timed_out_helper_group_is_killed() {
-        let dir = std::env::temp_dir().join(format!("own-helper-timeout-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pid");
         let script = format!(
@@ -1768,16 +1769,13 @@ mod tests {
             }
         });
         assert!(gone, "child {pid} is still running");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn helper_exit_does_not_wait_for_descendant_stdout() {
         for (exit_status, expected) in [(0, Some(b"the-key".as_slice())), (3, None)] {
-            let dir = std::env::temp_dir().join(format!(
-                "own-helper-exit-{}-{exit_status}",
-                std::process::id()
-            ));
+            let _guard = tempfile::tempdir().unwrap();
+            let dir = _guard.path().join("d");
             fs::create_dir_all(&dir).unwrap();
             let pid_file = dir.join("pid");
             let script = format!(
@@ -1805,17 +1803,14 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            fs::remove_dir_all(dir).unwrap();
         }
     }
 
     #[test]
     fn helper_output_is_drained_after_exit_without_following_descendant() {
-        for iteration in 0..20 {
-            let dir = std::env::temp_dir().join(format!(
-                "own-helper-parts-{}-{iteration}",
-                std::process::id()
-            ));
+        for _iteration in 0..20 {
+            let _guard = tempfile::tempdir().unwrap();
+            let dir = _guard.path().join("d");
             fs::create_dir_all(&dir).unwrap();
             let pid_file = dir.join("pid");
             let script = format!(
@@ -1842,7 +1837,6 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -1956,13 +1950,13 @@ path_template = "/a\nb"
     #[test]
     fn invalid_byte_paths_are_distinct() {
         use std::os::unix::ffi::OsStringExt;
-        let dir = std::env::temp_dir().join(format!("own-invalid-path-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(std::ffi::OsString::from_vec(b"caps\xff".to_vec()));
         let other = dir.join(std::ffi::OsString::from_vec(b"caps\xfe".to_vec()));
         assert_ne!(escaped_path(&path), escaped_path(&other));
         assert!(escaped_path(&path).ends_with("caps\\xFF"), "{}", escaped_path(&path));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2000,7 +1994,8 @@ allow_prefixes = ["/x\ny"]
     #[test]
     fn app_sources_and_report() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("own-app-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let key = dir.join("key.pem");
         let pem = format!(
@@ -2026,7 +2021,6 @@ allow_prefixes = ["/x\ny"]
             own.resolve(true, Duration::from_secs(1)).unwrap().0["keys"]["gh"],
             pem
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2060,14 +2054,14 @@ allow_prefixes = ["/x\ny"]
 
     #[test]
     fn app_default_host_missing_scope_and_digest() {
-        let dir = std::env::temp_dir().join(format!("own-app-digest-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("caps");
         let input = "[upstreams.gh]\nkind='github_app'\nprivate_key={env='UNUSED'}\n[capabilities.'own.push']\nkind='git_push'\nupstream='gh'\n";
         fs::write(&path, input).unwrap();
         let own = Own::parse(&path, input.as_bytes()).unwrap();
         assert_eq!(own.report(false, false).unwrap(), "  own.push  push  (none given) branches (none given)  https://api.github.com  key: env UNUSED (GitHub App ?; installed for (none given))\n");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2238,11 +2232,8 @@ allow_prefixes = ["/x\ny"]
     #[test]
     fn file_permissions_and_prompt() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!(
-            "hostside-own-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("key");
         fs::write(&path, b"test-secret\n").unwrap();
@@ -2297,7 +2288,6 @@ allow_prefixes = ["/x\ny"]
         assert!(ask("", true, &mut &b"yes\n"[..]));
         assert!(!ask("", true, &mut &b"YES\n"[..]));
         assert!(!ask("", false, &mut &b"yes\n"[..]));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Every field of a definition the approval's digest covers, by the keys the gateway takes

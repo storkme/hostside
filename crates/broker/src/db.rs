@@ -2448,8 +2448,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// charged from 0, and each session by its own figure alone.
     #[test]
     fn a_session_is_charged_past_its_own_figure_alone() {
-        let dir = std::env::temp_dir().join(format!("sbx-charged-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
@@ -2467,13 +2467,12 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert_eq!(db.charge_cpu(id, "s-2", "assistant", "2026-12-31", 900).unwrap(), 600, "as it does");
         assert_eq!((db.usage(&["assistant"], "2026-12-30").unwrap(), db.usage(&["assistant"], "2026-12-31").unwrap()), (1000, 600));
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_database_from_before_a_column_gains_it_at_open() {
-        let dir = std::env::temp_dir().join(format!("sbx-migrate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         Connection::open(&path)
@@ -2529,15 +2528,14 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert_eq!((db.taint(1).unwrap(), db.taint(1).unwrap()), (true, false));
         assert!(db.rows("1", []).unwrap()[0].tainted);
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A runner's word that it has no such guest, heard late, is of the session it was asked in: a
     /// row of a later one, booting or running, stays as it is.
     #[test]
     fn a_late_not_found_leaves_a_later_session_be() {
-        let dir = std::env::temp_dir().join(format!("sbx-late-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
@@ -2560,8 +2558,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// open, goes when the row runs again, and a `gone` row that comes back `stopped` keeps it.
     #[test]
     fn a_stopped_row_keeps_why_once_and_loses_it_when_it_runs_again() {
-        let dir = std::env::temp_dir().join(format!("sbx-why-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
@@ -2591,7 +2589,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert!(db.mark_stopped(r.id, "sbx_2", 60, false, Some("stop")).unwrap());
         assert_eq!(db.one("name = 'sw-assistant-1'", []).unwrap().unwrap().stopped_reason.as_deref(), Some("stop"));
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A database from before the `own` column (proposal 0013, stage 2) opens with it, and a row
@@ -2600,8 +2597,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// [`Db::set_status`]: proposal 0016, `R-111`).
     #[test]
     fn a_database_from_before_the_own_column_reads_no_names_and_an_end_keeps_them() {
-        let dir = std::env::temp_dir().join(format!("sbx-own-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
@@ -2644,7 +2641,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             assert_eq!((row.own.as_deref(), row.grants.as_deref()), (None, Some(r#"["a.read"]"#)), "{status}");
         }
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const NORMAL: i64 = 1;
@@ -3015,8 +3011,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// only ever moves on.
     #[test]
     fn a_refused_probe_gives_its_name_back() {
-        let dir = std::env::temp_dir().join(format!("sbx-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("broker.db")).unwrap();
         let starting = |db: &Db, client: &str, chosen: Option<&str>, env: Option<&str>| {
@@ -3054,7 +3050,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let (_, name) = starting(&db, "assistant", None, Some("my-project"));
         assert_eq!(name, "my-project-5");
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A row's id is never another sandbox's: locks, timers and a create's hold on its row
@@ -3077,8 +3072,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// row's id keeps its place in the count.
     #[test]
     fn the_rebuild_for_names_copies_every_column() {
-        let dir = std::env::temp_dir().join(format!("sbx-cols-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         let columns = |conn: &Connection| -> Vec<String> {
@@ -3122,7 +3117,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
             .unwrap();
         assert_eq!(id, 42);
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3141,8 +3135,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// client cannot take one of those again either.
     #[test]
     fn an_open_reserves_the_names_an_earlier_release_made() {
-        let dir = std::env::temp_dir().join(format!("sbx-back-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         let db = Db::open(&path).unwrap();
@@ -3164,7 +3158,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         drop(db);
         let db = Db::open(&path).unwrap();
         assert!(db.name_taken("assistant", "assistant-1").unwrap(), "a deleted row's name stays spent across an open");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A broker from before the "none" columns writes numbers beside a "none" it does not know:
@@ -3172,8 +3165,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     #[test]
     fn a_number_an_older_broker_stored_is_never_read_as_no_end() {
         use crate::rules::Length;
-        let dir = std::env::temp_dir().join(format!("sbx-none-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         Connection::open(&path).unwrap().execute_batch(FIRST).unwrap();
@@ -3194,7 +3187,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         db.conn.execute("UPDATE sandboxes SET session_id = 's-next', expires_ms = NULL WHERE id = ?1", [id]).unwrap();
         assert!(!row().no_end_now());
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3204,8 +3196,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     #[test]
     fn a_truncate_a_reader_blocks_is_owed_and_done_later_without_stalling_the_clearing() {
         use std::sync::atomic::Ordering::Relaxed;
-        let dir = std::env::temp_dir().join(format!("sbx-walowed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         let wal = dir.join("broker.db-wal");
@@ -3235,7 +3227,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert_eq!(bt, 5000, "the connection's own wait is back");
         drop(reader);
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The audit's prune, with a reader holding the log: the prune that deletes does not wait out
@@ -3244,8 +3235,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     #[test]
     fn a_prune_a_reader_blocks_is_owed_and_done_later_without_stalling() {
         use std::sync::atomic::Ordering::Relaxed;
-        let dir = std::env::temp_dir().join(format!("sbx-prune-owed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         let wal = dir.join("broker.db-wal");
@@ -3272,7 +3263,6 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         assert_eq!(bt, 5000, "the connection's own wait is back");
         drop(reader);
         drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A database of the seven-day-default binary: its persistent rows carry
@@ -3282,8 +3272,8 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
     /// and a fresh database gets the key without the write.
     #[test]
     fn a_database_of_the_seven_day_default_loses_its_implicit_expiry() {
-        let dir = std::env::temp_dir().join(format!("sbx-expiry-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broker.db");
         let db = Db::open(&path).unwrap();
@@ -3362,6 +3352,5 @@ INSERT INTO commands (id, sandbox, session, created) VALUES ('cmd_old', 1, 'sbx_
         let fresh = dir.join("fresh.db");
         Db::open(&fresh).unwrap();
         assert!(Db::open(&fresh).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 

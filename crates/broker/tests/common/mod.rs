@@ -5,7 +5,7 @@
 
 pub mod fake_runner;
 #[allow(unused_imports)]
-pub use fake_runner::{Fake, FakeRef, FrameRec, Hold, Program, Recorded, Vm};
+pub use fake_runner::{Fake, FakeRef, FrameRec, Hold, Program, Recorded, RunnerSock, Vm};
 
 use axum::body::Bytes;
 use axum::http::HeaderMap;
@@ -16,7 +16,6 @@ use hostsided::config::Config;
 use hostsided::App;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// A broker token of the TCP days (`sbk_…`), still a secret shape. Built from
@@ -121,11 +120,13 @@ pub struct H {
     pub config: PathBuf,
     pub metrics: SocketAddr,
     /// The fake runner's socket.
-    pub socket: PathBuf,
+    pub socket: RunnerSock,
+    /// Removes `dir` when the harness is dropped, a failing test's too.
+    pub _tmp: tempfile::TempDir,
 }
 
 /// The fake runner alone, on a fresh socket.
-pub async fn start_fake() -> (FakeRef, PathBuf) {
+pub async fn start_fake() -> (FakeRef, RunnerSock) {
     fake_runner::start_fake().await
 }
 
@@ -185,7 +186,6 @@ pub async fn start_ctl_extra(extra: &str) -> H {
 }
 
 async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, control_extra: &str) -> H {
-    static N: AtomicU32 = AtomicU32::new(0);
     // The broker's log, for a test being debugged: SBX_LOG=debug.
     if let Ok(filter) = std::env::var("SBX_LOG") {
         let _ = tracing_subscriber::fmt()
@@ -195,13 +195,8 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, contro
     }
     let (f, socket) = start_fake().await;
 
-    let dir = std::env::temp_dir().join(format!(
-        "sbx-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new().prefix("sbx-").tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let uid = unsafe { libc::getuid() };
     let mut text = tweak(base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), uid));
     if control {
@@ -222,6 +217,7 @@ async fn start_inner(tweak: impl FnOnce(String) -> String, control: bool, contro
         config,
         metrics: running.metrics_addr.unwrap(),
         socket,
+        _tmp: tmp,
     }
 }
 

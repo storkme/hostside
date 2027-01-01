@@ -590,6 +590,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
  "tokio",
  "toml",
  "tracing-subscriber",
@@ -614,6 +615,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
 ]
 
 [[package]]
@@ -622,6 +624,7 @@ version = "0.8.0"
 dependencies = [
  "serde_json",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]
@@ -685,6 +688,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -698,6 +702,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -717,6 +722,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -773,6 +779,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",

@@ -9,8 +9,8 @@ use std::os::unix::fs::MetadataExt;
 
 /// Starts a broker whose listener named in `says` cannot open, and asks each of `others`.
 async fn refused(tag: &str, says: &str, others: &[&str], spoil: impl FnOnce(&std::path::Path, String) -> String) {
-    let dir = std::env::temp_dir().join(format!("sbx-order-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let (_fake, socket) = start_fake().await;
     let text = base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), dir.metadata().unwrap().uid());
@@ -27,7 +27,6 @@ async fn refused(tag: &str, says: &str, others: &[&str], spoil: impl FnOnce(&std
         let e = tokio::net::UnixStream::connect(&sock).await.expect_err(&format!("{tag}: {client} is served"));
         assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{tag}: {client}: {e}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

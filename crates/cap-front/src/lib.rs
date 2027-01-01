@@ -1266,22 +1266,29 @@ fn dup_unix(s: &UnixStream) -> io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     use hyper::body::Incoming;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hostside-gateway-front-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A test's own directory, removed when it is dropped, a failing test's too.
+    struct TestDir(tempfile::TempDir);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir(tempfile::Builder::new().prefix(&format!("{name}-")).tempdir().unwrap())
     }
 
     async fn write_frame(s: &mut UnixStream, frame_ty: u8, payload: &[u8]) {
@@ -1422,7 +1429,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A gateway that answers from the head, as the gateway does a `GET` or a `HEAD` that names a
@@ -1504,7 +1510,6 @@ mod tests {
         assert_eq!((c.bad_frame, c.bad_http, c.upstream_err), (0, 0, 0));
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `SEC-BOUND-03`: a chunked body on a `GET` is the front's to bound as a `POST`'s is. Never
@@ -1550,7 +1555,6 @@ mod tests {
         assert_eq!(seen[0].iter().find(|(k, _)| k == "transfer-encoding").map(|(_, v)| v.as_str()), Some("chunked"), "framed as chunked, so the body was polled: {:?}", seen[0]);
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `SEC-BOUND-03`: the gateway refuses a `GET` or a `HEAD` that names a body from the head, as it
@@ -1583,7 +1587,6 @@ mod tests {
         assert_eq!((c.bad_frame, c.bad_http, c.upstream_err), (0, 0, 0), "the gateway's refusals, whole");
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1656,7 +1659,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1708,7 +1710,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1728,7 +1729,6 @@ mod tests {
         assert_eq!(front.counters().bad_frame, 1);
 
         front.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1772,7 +1772,6 @@ mod tests {
 
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1809,7 +1808,6 @@ mod tests {
         assert!(String::from_utf8(bytes).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1883,7 +1881,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Proposal 0016 stage 4, part A: the front knows no capability. Two calls in flight, one
@@ -1928,7 +1925,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1964,7 +1960,6 @@ mod tests {
         assert_eq!(front.counters().tunnels_open, 0);
 
         front.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2025,7 +2020,6 @@ mod tests {
         assert!(shared.tunnels.lock().unwrap().live.is_empty());
 
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2080,7 +2074,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2148,7 +2141,6 @@ mod tests {
             .await
             .expect("upstream socket should close when GuardedBody drops");
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2226,7 +2218,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2262,7 +2253,6 @@ mod tests {
 
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2327,7 +2317,6 @@ mod tests {
 
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2358,7 +2347,6 @@ mod tests {
 
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A gateway that answers at once and closes while the guest is still sending (what the
@@ -2414,7 +2402,6 @@ mod tests {
             assert!(text.contains("the body is over this route's limit"), "{name}: {text}");
             front.shutdown().await;
             srv.await.unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2472,7 +2459,6 @@ mod tests {
             assert!(fin, "round {round}: the answer was cut, not ended");
             front.shutdown().await;
             srv.await.unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2586,7 +2572,6 @@ mod tests {
         assert_eq!(front.counters().bad_frame, 0, "a drained upload is not a bad frame");
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// HS-82: a guest that floods valid `TUNNEL_DATA` frames, many to a write, after the early answer and
@@ -2647,7 +2632,6 @@ mod tests {
         assert!(after + Duration::from_millis(200) >= linger && after < Duration::from_secs(5), "let go after {after:?}, the linger is {linger:?}");
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// HS-82: the same flood, started at once after the request head, before the answer is read. The
@@ -2699,7 +2683,6 @@ mod tests {
         assert!(after + Duration::from_millis(200) >= linger && after < Duration::from_secs(5), "let go after {after:?}, the linger is {linger:?}");
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The early-answer allowance is for an answer that was sent: a gateway that takes the
@@ -2735,7 +2718,6 @@ mod tests {
         assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "{text}");
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A guest whose request ends before its body does is told so as the gateway tells it
@@ -2761,7 +2743,6 @@ mod tests {
         assert!(text.contains("the request body did not arrive whole"), "{text}");
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A request the front cannot send on because nothing listens where it forwards
@@ -2786,7 +2767,6 @@ mod tests {
         assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the gateway could not be reached, so the call was not sent on to the tool; it may be tried again shortly\"}"), "{text}");
         assert_eq!(front.counters().upstream_err, 1);
         front.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A gateway that takes the connection and sends bytes that are no HTTP/1.1 answer, or
@@ -2823,7 +2803,6 @@ mod tests {
             assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "{name}: {text}");
             front.shutdown().await;
             srv.await.unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -2856,7 +2835,6 @@ mod tests {
         assert!(text.ends_with("{\"error\":\"gateway_unavailable\",\"message\":\"the connection to the gateway ended before a whole answer, so the call may or may not have reached the tool\"}"), "{text}");
         front.shutdown().await;
         srv.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A request past the front's whole-exchange time limit is its own `upstream_timeout`
@@ -2892,7 +2870,6 @@ mod tests {
         assert!(text.ends_with("{\"error\":\"upstream_timeout\",\"message\":\"the capability request did not get a whole answer within the front's time limit\"}"), "{text}");
         front.shutdown().await;
         srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The two failures the front answers before anything is sent on, at the unit boundary:

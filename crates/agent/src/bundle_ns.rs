@@ -68,7 +68,8 @@ mod tests {
             assert!(out.status.success(), "unshare child failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
-        let base = std::env::temp_dir().join(format!("hostside-bundle-ns-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let (covered, bare) = (base.join("covered/.sb"), base.join("bare/.sb"));
         for d in [&covered, &bare] {
             std::fs::create_dir_all(d.join("root/upper")).unwrap();
@@ -93,6 +94,5 @@ mod tests {
         assert!(!covered.join("root").exists(), "and the cover is still on for everyone else");
         assert_eq!(child_sees(&bare), "installed\n", "no cover: EINVAL, and the directory as it is");
         rustix::mount::unmount(&covered, rustix::mount::UnmountFlags::empty()).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

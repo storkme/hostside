@@ -227,7 +227,8 @@ mod tests {
 
     #[test]
     fn the_listener_removes_only_its_own_socket() {
-        let dir = std::env::temp_dir().join(format!("hs-unlink-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("l.sock");
         let _ = std::fs::remove_file(&p);
@@ -244,7 +245,6 @@ mod tests {
         drop(guard);
         assert_eq!(std::fs::read(&p).unwrap(), b"someone else's");
         drop(l);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

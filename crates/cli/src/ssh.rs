@@ -724,8 +724,8 @@ mod tests {
     #[test]
     fn the_control_directory_is_the_users_alone() {
         use std::os::unix::fs::PermissionsExt;
-        let top = std::env::temp_dir().join(format!("hs-ctl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&top);
+        let _guard = tempfile::tempdir().unwrap();
+        let top = _guard.path().join("d");
         let me = rustix::process::geteuid().as_raw();
         let dir = top.join("a").join("ssh");
         assert!(private_dir(&dir, me));
@@ -735,6 +735,5 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&dir, top.join("link")).unwrap();
         assert!(!private_dir(&top.join("link"), me));
-        std::fs::remove_dir_all(&top).unwrap();
     }
 }

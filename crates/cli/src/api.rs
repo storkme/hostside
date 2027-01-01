@@ -586,7 +586,8 @@ mod tests {
     #[tokio::test]
     async fn a_session_out_of_time_is_told_by_the_hosts_clock() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let sock = std::env::temp_dir().join(format!("hs-time-{}.sock", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let sock = _guard.path().join("d");
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let answers = [
@@ -689,7 +690,8 @@ mod tests {
     /// refused: the second line says what to look at.
     #[tokio::test]
     async fn a_connection_closed_with_no_answer_names_the_forward() {
-        let sock = std::env::temp_dir().join(format!("hs-no-answer-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let sock = _guard.path().join("d");
         let _ = std::fs::remove_file(&sock);
         let l = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move { while let Ok((s, _)) = l.accept().await { drop(s); } });
@@ -870,7 +872,8 @@ mod stream_upgrade_test {
 
     #[tokio::test]
     async fn sends_hostside_stream_upgrade() {
-        let dir = std::env::temp_dir().join(format!("hostside-stream-test-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("api.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -904,6 +907,5 @@ mod stream_upgrade_test {
         let _ = client.stream("example", "port=80").await.unwrap();
         let request = server.await.unwrap().to_ascii_lowercase();
         assert!(request.contains("\r\nupgrade: hostside-stream\r\n"), "{request}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

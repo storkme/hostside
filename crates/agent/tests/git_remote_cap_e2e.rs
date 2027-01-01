@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_git-remote-cap");
@@ -297,14 +297,8 @@ struct Bed {
     /// A work tree that pushes to `bare` by path: how upstream moves.
     seed: PathBuf,
     clock: AtomicU64,
-}
-
-impl Drop for Bed {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
+    /// Removes `dir` when the bed is dropped, a failing test's too; last, so after the gateway.
+    _tmp: tempfile::TempDir,
 }
 
 /// `None`, and a note, where the tools these tests drive are missing.
@@ -315,14 +309,12 @@ fn bed(name: &str) -> Option<Bed> {
         eprintln!("skipping {name}: git or git-http-backend is not installed");
         return None;
     }
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("hostside-grc-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new().prefix("grc-").tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let gateway = Gateway::start(&dir);
     let bare = gateway.shared.root.join("test-org").join("test-repo.git");
     let seed = dir.join("seed");
-    let bed = Bed { dir, gateway, bare, seed, clock: AtomicU64::new(1_700_000_000) };
+    let bed = Bed { dir, gateway, bare, seed, clock: AtomicU64::new(1_700_000_000), _tmp: tmp };
 
     // HEAD on a branch that is neither `master` nor `main`.
     bed.ok(&bed.dir, &["init", "-q", "--bare", "-b", "trunk", bed.bare.to_str().unwrap()]);

@@ -325,7 +325,8 @@ mod tests {
     #[tokio::test]
     async fn a_copy_out_does_not_follow_a_link_at_the_old_temp_name() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("hostside-cp-link-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let root = _guard.path().join("d");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         let target = root.join("out.txt");
@@ -354,7 +355,8 @@ mod tests {
 
     #[test]
     fn archives_hold_files_dirs_and_links() {
-        let root = std::env::temp_dir().join(format!("hostside-cp-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let root = _guard.path().join("d");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("tree/sub")).unwrap();
         fs::write(root.join("tree/a.txt"), b"alpha").unwrap();

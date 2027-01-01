@@ -767,17 +767,20 @@ mod tests {
                 eprintln!("unshare -Urm not permitted; skipping the cover's test");
                 return;
             }
+            // The directory is this process's, outside the namespace: the child's mounts are
+            // gone when it has ended, and only then can the directory be removed.
+            let tmp = tempfile::tempdir().unwrap();
             let out = Command::new("unshare")
                 .args(["-Urm", "--"])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "init::tests::a_recursive_command_over_the_workspace_meets_the_cover", "--nocapture"])
-                .env(ENV_KEY, "1")
+                .env(ENV_KEY, tmp.path())
                 .output()
                 .unwrap();
             assert!(out.status.success(), "unshare child failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
-        let base = std::env::temp_dir().join(format!("hostside-agent-cover-{}", std::process::id()));
+        let base = std::path::PathBuf::from(std::env::var_os(ENV_KEY).unwrap()).join("d");
         // A workspace as a mount of its own, as the disk is, with the agent's directory on it.
         let workspace = |name: &str| {
             let work = base.join(name);
@@ -848,8 +851,8 @@ mod tests {
     #[test]
     fn ensure_owned_dir_replaces_symlinks_and_files_and_fixes_mode() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("hostside-agent-init-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
@@ -888,7 +891,6 @@ mod tests {
         ensure_owned_dir(t_str, uid, gid, 0o700, "test dir").unwrap();
         assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

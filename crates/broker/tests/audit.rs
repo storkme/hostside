@@ -356,8 +356,8 @@ async fn the_sweep_prunes_rows_past_their_retention() {
 
 #[test]
 fn a_retention_of_zero_is_refused_and_check_config_says_the_days() {
-    let dir = std::env::temp_dir().join(format!("sbx-audit-check-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
     let base = base_config("/run/hostside-runner/api.sock", dir.to_str().unwrap(), 1000);
@@ -374,7 +374,6 @@ fn a_retention_of_zero_is_refused_and_check_config_says_the_days() {
     assert!(err.contains("audit.retention_days must be at least 1"), "{err}");
     let (code, _, err) = run(&format!("{base}\n[audit]\nretention = 3\n"));
     assert_eq!(code, Some(1), "an unknown key: {err}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Names a guest made its proxy refuse (long ones, many) shorten the row's list of names:

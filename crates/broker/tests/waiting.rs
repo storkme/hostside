@@ -741,8 +741,8 @@ async fn a_resume_that_claims_the_running_place_wakes_the_call_behind_it() {
 #[tokio::test]
 async fn a_restart_drops_waiting_calls_and_remembers_none() {
     let (fake, socket) = start_fake().await;
-    let dir = std::env::temp_dir().join(format!("sbx-restart-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap());
     let text = one_running(base_config(socket.to_str().unwrap(), dir.to_str().unwrap(), uid));
@@ -814,7 +814,6 @@ async fn a_restart_drops_waiting_calls_and_remembers_none() {
     let listed = call("assistant", "GET", "/v1/sandboxes", None).await.unwrap().json();
     assert_eq!(listed["sandboxes"].as_array().unwrap().len(), 1, "{listed}");
     assert_eq!(second.app.waiting_calls(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

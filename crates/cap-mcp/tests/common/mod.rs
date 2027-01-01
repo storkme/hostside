@@ -4,7 +4,6 @@
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What the fake server read of one request.
@@ -25,20 +24,14 @@ impl Captured {
 pub struct Fake {
     pub sock: PathBuf,
     pub seen: Arc<Mutex<Vec<Captured>>>,
+    /// The socket's directory, removed with the fake.
+    pub _dir: tempfile::TempDir,
 }
 
 impl Fake {
     pub fn requests(&self) -> Vec<Captured> {
         self.seen.lock().unwrap().clone()
     }
-}
-
-pub fn temp_dir(name: &str) -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("cm-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// A whole HTTP answer with a `Content-Length`.
@@ -84,8 +77,8 @@ fn read_request(stream: &mut UnixStream) -> Option<Captured> {
 
 /// Listens on a new socket; `handler` gives the raw bytes to answer each request with.
 pub fn fake(handler: impl Fn(&Captured) -> Vec<u8> + Send + Sync + 'static) -> Fake {
-    let dir = temp_dir("sock");
-    let sock = dir.join("cap.sock");
+    let dir = tempfile::Builder::new().prefix("cm-").tempdir().unwrap();
+    let sock = dir.path().join("cap.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
@@ -104,7 +97,7 @@ pub fn fake(handler: impl Fn(&Captured) -> Vec<u8> + Send + Sync + 'static) -> F
             });
         }
     });
-    Fake { sock, seen }
+    Fake { sock, seen, _dir: dir }
 }
 
 pub fn grants_fixture() -> serde_json::Value {

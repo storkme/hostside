@@ -40,14 +40,25 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside")
 }
 
-fn own_dirs() -> &'static Path {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("hostside-bundle-test-xdg-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("config")).unwrap();
-        std::fs::create_dir_all(d.join("state")).unwrap();
-        d
-    })
+thread_local! {
+    static KEPT: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OWN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Holds `dir` until the thread that asked ends, and removes it then, a failing test's too:
+/// each test has a thread of its own. Its path.
+fn keep(dir: tempfile::TempDir) -> PathBuf {
+    let path = dir.path().to_path_buf();
+    KEPT.with(|k| k.borrow_mut().push(dir));
+    path
+}
+
+/// A configuration and a state directory of this test's own (HS-199): no test reads the caller's
+/// capabilities file or writes the trusted-capabilities file of whoever runs them. They are the
+/// thread's: a command run from a spawned task may get others, empty, so a test that writes a file
+/// there runs its commands from its own thread.
+fn own_dirs() -> PathBuf {
+    OWN.with(|o| o.borrow_mut().get_or_insert_with(|| keep(tempfile::Builder::new().prefix("xdg-").tempdir().unwrap())).clone())
 }
 
 fn hostside_cmd(sock: &Path, args: &[&str]) -> tokio::process::Command {

@@ -171,10 +171,9 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
-    fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("made-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    /// A directory of a test's own, removed when it is dropped.
+    fn dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(&format!("made-{tag}-")).tempdir().unwrap()
     }
 
     fn entry(name: &str) -> Entry {
@@ -211,7 +210,8 @@ mod tests {
 
     #[test]
     fn writers_at_once_lose_no_line_and_the_record_is_bounded() {
-        let path = dir("many").join("sandboxes-made");
+        let tmp = dir("many");
+        let path = tmp.path().join("sandboxes-made");
         std::thread::scope(|s| {
             for i in 0..16 {
                 let path = &path;
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn a_bad_record_says_nothing_and_a_held_lock_is_not_waited_for_long() {
         let d = dir("bad");
-        let path = d.join("sandboxes-made");
+        let path = d.path().join("sandboxes-made");
         change::<Entry>(&path, |all| all.push(entry("a"))).unwrap();
         std::fs::write(&path, b"\xff not json\n{\"host\": 1}\n").unwrap();
         assert_eq!(read::<Entry>(&path).unwrap(), []);

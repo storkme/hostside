@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -31,11 +31,24 @@ fn forking() -> std::sync::MutexGuard<'static, ()> {
     FORK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hostside-proxy-bin-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A test's own directory, removed when it is dropped, a failing test's too.
+struct TestDir(tempfile::TempDir);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+fn temp_dir(tag: &str) -> TestDir {
+    TestDir(tempfile::Builder::new().prefix(&format!("{tag}-")).tempdir().unwrap())
 }
 
 /// The proxy as the runner has it: fd 3 the listener, stdin and stdout
@@ -243,7 +256,6 @@ fn the_control_channel_and_the_refusals() {
     assert!(stderr.contains("policy generation=1 names=1 any_name=false closed=0\n"), "{stderr}");
     assert!(path.exists(), "fd 3 was the runner's: the binary removed nothing");
     assert!(UnixStream::connect(&path).is_err(), "and nothing listens on it any more");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -258,7 +270,6 @@ fn stdins_end_is_a_shutdown() {
     assert_eq!(code, 0, "{stderr}");
     words_only(&stderr);
     assert!(stderr.ends_with("shutdown\n"), "{stderr}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -317,7 +328,6 @@ fn a_line_that_does_not_parse_ends_the_proxy() {
     let long = format!(r#"{{"op":"policy","names":["{}"],"ports":[443],"any_name":false}}"#, "a".repeat(300 * 1024));
     proxy.send(&long);
     assert_eq!(proxy.finish(Duration::from_secs(5)).0, 2);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -360,7 +370,6 @@ fn what_keeps_it_from_starting() {
         proxy.json(Duration::from_secs(5));
         assert_eq!(proxy.finish(Duration::from_secs(5)).0, 0, "{mode}");
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -401,7 +410,6 @@ fn fd3_must_be_a_listening_unix_socket() {
         std::thread::sleep(Duration::from_millis(20));
     }
     drop((listener, client, accepted));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A runner that stops reading stdout does not stop the serving: the
@@ -439,7 +447,6 @@ fn a_runner_not_reading_stdout_stops_no_tunnel() {
     let (code, stderr) = proxy.finish(Duration::from_secs(5));
     assert_eq!(code, 0, "{stderr}");
     words_only(&stderr);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `shutdown` with the recording never turned on: the proxy exits 0 right after its last
@@ -463,7 +470,6 @@ fn a_proxy_never_told_to_record_exits_after_its_shutdown_answer() {
     assert_eq!(code, 0, "{stderr}");
     words_only(&stderr);
     assert!(stderr.ends_with("shutdown\n") && !stderr.contains("recording\n"), "{stderr}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `{"ready": true, "connections": true}`: the proxy of HS-111 says it keeps connection
@@ -562,7 +568,6 @@ fn connection_records_are_kept_once_the_policy_line_says_so_and_drain_after_the_
     words_only(&stderr);
     assert!(stderr.contains("recording\n") && stderr.ends_with("shutdown\n"), "{stderr}");
     assert!(!stderr.contains("other.com") && !stderr.contains("example.com"), "never a name on stderr (G-9): {stderr}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `connections` field in the *first* policy line (before `ready`) is not taken: the runner
@@ -576,5 +581,4 @@ fn the_first_policy_line_carries_no_connections_field() {
     let (code, stderr) = proxy.finish(Duration::from_secs(5));
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.ends_with("bad_line\n"), "{stderr}");
-    let _ = std::fs::remove_dir_all(dir);
 }

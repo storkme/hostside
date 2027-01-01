@@ -193,8 +193,8 @@ mod tests {
 
     #[test]
     fn discovers_a_repository_and_refuses_a_directory() {
-        let t = std::env::temp_dir().join(format!("hs-git-local-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&t);
+        let _guard = tempfile::tempdir().unwrap();
+        let t = _guard.path().join("d");
         std::fs::create_dir_all(t.join("plain")).unwrap();
         run(&t, ["init", "-q", "repo"]).unwrap();
         let r = LocalRepo::discover(&t.join("repo")).unwrap();
@@ -209,6 +209,5 @@ mod tests {
             .status()
             .unwrap();
         assert!(!e.success());
-        std::fs::remove_dir_all(&t).unwrap();
     }
 }

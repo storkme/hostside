@@ -1064,12 +1064,19 @@ mod tests {
         let label = format!("collision-{}", sandbox::unique());
         let existing = std::env::temp_dir().join(format!("hostside-{label}-first"));
         std::fs::create_dir(&existing).unwrap();
+        // Removed when the test ends, a failing one too.
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _existing = Remove(existing.clone());
         let mut attempts = 0;
         let dir = TempDir::new_with(&label, || { attempts += 1; Ok(if attempts == 1 { "first" } else { "second" }.into()) }).unwrap();
         assert_eq!(attempts, 2);
         assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(existing.is_dir());
-        std::fs::remove_dir(existing).unwrap();
     }
 
     #[test]

@@ -3090,8 +3090,8 @@ async fn a_list_asks_every_runner_its_rows_are_on() {
 /// machine; deploy/config.toml is parsed below, uid names and all).
 #[test]
 fn check_config_validates_without_starting() {
-    let dir = std::env::temp_dir().join(format!("sbx-check-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
     let run = |text: &str| {
@@ -3166,15 +3166,14 @@ fn check_config_validates_without_starting() {
     let (code, out, err) = run(&runner_key("disk_reclaim_below_bytes = 100\ndisk_reclaim_max_per_sweep = 2\n"));
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("config OK"), "{out}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// HS-88: `environments_max` above 0 for a client that may not keep sandboxes fails
 /// `--check-config` (making one needs a kept sandbox); with persistence it is taken.
 #[test]
 fn check_config_refuses_environments_without_persistence() {
-    let dir = std::env::temp_dir().join(format!("sbx-check-env-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
     let run = |text: &str| {
@@ -3198,7 +3197,6 @@ fn check_config_refuses_environments_without_persistence() {
     let (code, out, err) = run(&with);
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("config OK"), "{out}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

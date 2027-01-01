@@ -473,12 +473,8 @@ mod tests {
     /// of the three, this fails.
     #[tokio::test]
     async fn wait_ready_escapes_a_hostile_helpers_output() {
-        let dir = std::env::temp_dir().join(format!(
-            "sbx-wait-ready-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("api.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();

@@ -1830,6 +1830,8 @@ mod tests {
     impl Drop for TempTree {
         fn drop(&mut self) {
             let _ = restore_perms_and_remove(&self.root);
+            // What is left is a tree deeper than a path can name (the deep test's): removed by descriptors.
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -2978,6 +2980,9 @@ mod tests {
                 return;
             }
             let exe = std::env::current_exe().unwrap();
+            // The directory is this process's, outside the namespace: the child's mounts are
+            // gone when it has ended, and only then can the directory be removed.
+            let tmp = tempfile::tempdir().unwrap();
             let out = Command::new("unshare")
                 .args(["-Urm", "--"])
                 .arg(&exe)
@@ -2986,7 +2991,7 @@ mod tests {
                     "bundle_pack::tests::root_features_in_user_namespace",
                     "--nocapture",
                 ])
-                .env(ENV_KEY, "1")
+                .env(ENV_KEY, tmp.path())
                 .output()
                 .unwrap();
             assert!(
@@ -3003,8 +3008,7 @@ mod tests {
 
         // Inside `unshare -Urm`: mount a tmpfs so we can test mount boundaries, bundle_disk,
         // whiteouts (char 0:0), and xattrs cleanly.
-        let t = TempTree::new("unshare");
-        let base_tmp = t.root.join("fs");
+        let base_tmp = std::path::PathBuf::from(std::env::var_os(ENV_KEY).unwrap()).join("fs");
         fs::create_dir_all(&base_tmp).unwrap();
         if let Err(e) = mount_tmpfs(&base_tmp) {
             eprintln!("mount tmpfs failed in unshare: {e}; skipping");

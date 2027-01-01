@@ -588,8 +588,8 @@ mod dot_tests {
     }
 
     fn scratch_src() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("incl-dot-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        // Its own directory, kept by the test's thread until it ends (recipe.rs's `scratch`).
+        let d = crate::recipe::tests::scratch().join("d");
         for f in ["x", "a/x", ".cargo/x", ".hidden", "a/.y/x", ".git/x"] {
             let p = d.join(f);
             fs::create_dir_all(p.parent().unwrap()).unwrap();

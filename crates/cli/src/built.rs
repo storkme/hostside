@@ -125,8 +125,8 @@ mod tests {
 
     #[test]
     fn of_two_projects_at_once_the_last_that_built_is_known_whoever_wrote_last() {
-        let d = std::env::temp_dir().join(format!("built-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let _guard = tempfile::tempdir().unwrap();
+        let d = _guard.path().join("d");
         let p = |n: &str| Project { record: Some(d.join("environments-built")), host: "h".into(), git_dir: n.into(), top: format!("/{n}"), roots: Some(vec![n.into()]) };
         let env = |build: u64| json!({"name": "dev", "build": build, "built_ms": 7});
         p("b").record(&env(2));

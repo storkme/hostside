@@ -259,10 +259,9 @@ mod tests {
 
     /// A repository with a branch `main`, a branch `feature`, tags `v1` (lightweight) and
     /// `vt` (annotated), a branch and a tag both named `dup`, and `refs/remotes/origin/main`.
-    fn repo() -> (std::path::PathBuf, LocalRepo) {
-        let dir = std::env::temp_dir().join(format!("hs-refspec-{}-{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn repo() -> (tempfile::TempDir, LocalRepo) {
+        let tmp = tempfile::Builder::new().prefix("hs-refspec-").tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let id = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
         let commit = |msg: &str| {
             let mut c = crate::git::local::git(&dir);
@@ -280,10 +279,10 @@ mod tests {
         crate::git::local::run(&dir, ["tag", "dup"]).unwrap();
         crate::git::local::run(&dir, ["update-ref", "refs/remotes/origin/main", "main"]).unwrap();
         let r = LocalRepo::discover(&dir).unwrap();
-        (dir, r)
+        (tmp, r)
     }
 
-    fn err(r: &(std::path::PathBuf, LocalRepo), arg: Option<&str>) -> String {
+    fn err(r: &(tempfile::TempDir, LocalRepo), arg: Option<&str>) -> String {
         parse_push(&r.1, arg, false).expect_err("refused")
     }
 
@@ -304,7 +303,6 @@ mod tests {
         r.1.run(["checkout", "-q", "--detach", "HEAD"]).unwrap();
         assert!(parse_push(&r.1, None, false).unwrap() == PushSpec::Current);
         assert!(resolve_push(&r.1, &PushSpec::Current).unwrap_err().contains("HEAD is not on a branch"));
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 
     #[test]
@@ -322,7 +320,6 @@ mod tests {
         assert_eq!(parse_push(&r.1, Some("refs/heads/main:refs/heads/feature"), false).unwrap(), PushSpec::To { src: "refs/heads/main".into(), dst: "feature".into() });
         let p = resolve_push(&r.1, &PushSpec::Branch("feature".into())).unwrap();
         assert_eq!(p.commit, r.1.run(["rev-parse", "feature"]).unwrap().trim());
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 
     #[test]
@@ -333,7 +330,6 @@ mod tests {
         assert!(err(&r, Some("dup:feature")).contains("`dup` matches more than one ref (refs/tags/dup, refs/heads/dup)"));
         // The full names are not ambiguous.
         assert_eq!(parse_push(&r.1, Some("refs/heads/dup:feature"), false).unwrap(), PushSpec::To { src: "refs/heads/dup".into(), dst: "feature".into() });
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 
     #[test]
@@ -350,7 +346,6 @@ mod tests {
             assert_eq!(parse_push(&r.1, Some(&format!("{s}:feature")), false).unwrap(), PushSpec::To { src: s.into(), dst: "feature".into() }, "{s}");
             assert!(resolve_push(&r.1, &PushSpec::To { src: s.into(), dst: "feature".into() }).is_ok(), "{s}");
         }
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 
     #[test]
@@ -369,7 +364,6 @@ mod tests {
         assert!(resolve_push(&r.1, &PushSpec::To { src: "HEAD^{tree}".into(), dst: "feature".into() }).unwrap_err().contains("is not a commit"));
         assert!(resolve_push(&r.1, &PushSpec::To { src: "nosuch".into(), dst: "feature".into() }).unwrap_err().contains("`nosuch` is not a commit"));
         assert!(resolve_push(&r.1, &PushSpec::Branch("nosuch".into())).unwrap_err().contains("there is no branch refs/heads/nosuch"));
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 
     #[test]
@@ -381,7 +375,6 @@ mod tests {
             assert_eq!(e, FORCED);
         }
         assert_eq!(parse_push(&r.1, Some("+main"), false).err().unwrap(), FORCED);
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 
     #[test]
@@ -416,6 +409,5 @@ mod tests {
         }
         assert!(parse_fetch(&r.1, Some("main "), false).unwrap_err().contains("is not a refspec (whitespace"));
         assert!(parse_push(&r.1, Some("main:feature "), false).unwrap_err().contains("is not a refspec (whitespace"));
-        std::fs::remove_dir_all(&r.0).unwrap();
     }
 }

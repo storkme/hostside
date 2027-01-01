@@ -576,6 +576,41 @@ pub struct LocalSandbox {
     unanswered: std::sync::Mutex<Vec<u64>>,
     /// Every upload refused, as the broker would.
     refuse_uploads: std::sync::atomic::AtomicBool,
+    /// Whether `root` is this one's own (made by `new`, `with_cap`): removed when it is dropped.
+    owns_root: bool,
+    /// The commands still running on a thread of their own: one whose call was dropped goes on
+    /// running, and would make its directories again after `root` was removed.
+    running: std::sync::Arc<AtomicU64>,
+}
+
+/// Counts a running command (or an unpacking) from its making to when it ends, or the thread that
+/// ran it does.
+struct Running(std::sync::Arc<AtomicU64>);
+
+impl Running {
+    fn new(count: &std::sync::Arc<AtomicU64>) -> Running {
+        count.fetch_add(1, Ordering::SeqCst);
+        Running(count.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for LocalSandbox {
+    fn drop(&mut self) {
+        if self.owns_root {
+            // What still runs is waited for, for 20 seconds at most, before `root` goes.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while self.running.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 }
 
 impl LocalSandbox {
@@ -589,7 +624,9 @@ impl LocalSandbox {
         let root = std::env::temp_dir().join(format!("hostside-sandbox-{}", unique()));
         std::fs::create_dir_all(root.join("tmp"))?;
         std::fs::create_dir_all(root.join("home"))?;
-        LocalSandbox::with_cap_at(cap, root)
+        let mut sb = LocalSandbox::with_cap_at(cap, root)?;
+        sb.owns_root = true;
+        Ok(sb)
     }
 
     /// One whose directories are under `root` already (the temporary and home ones made here).
@@ -612,6 +649,8 @@ impl LocalSandbox {
             calls: AtomicU64::new(0),
             unanswered: std::sync::Mutex::new(vec![]),
             refuse_uploads: std::sync::atomic::AtomicBool::new(false),
+            owns_root: false,
+            running: std::sync::Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -706,7 +745,9 @@ impl Sandbox for LocalSandbox {
                 Some((c, rest)) => (c.clone(), rest.to_vec()),
                 None => return Err(Error::other("no command to run")),
             };
+            let running = Running::new(&self.running);
             tokio::task::spawn_blocking(move || {
+                let _running = running;
                 let shown = argv.join(" ");
                 let out = std::process::Command::new(command)
                     .args(&args)
@@ -737,7 +778,12 @@ impl Sandbox for LocalSandbox {
         }
         let dir = dir.to_path_buf();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || untar_gz(&tgz, &dir).map_err(|e| Error::other(format!("{}: {e}", dir.display())))).await.map_err(|e| Error::other(format!("a thread: {e}")))?
+            let running = Running::new(&self.running);
+            tokio::task::spawn_blocking(move || {
+                let _running = running;
+                untar_gz(&tgz, &dir).map_err(|e| Error::other(format!("{}: {e}", dir.display())))
+            })
+            .await.map_err(|e| Error::other(format!("a thread: {e}")))?
         })
     }
 
@@ -806,8 +852,8 @@ mod tests {
 
     #[test]
     fn a_tar_round_trips_as_the_agent_takes_it() {
-        let root = std::env::temp_dir().join(format!("hostside-sandbox-tar-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let _guard = tempfile::tempdir().unwrap();
+        let root = _guard.path().join("d");
         std::fs::create_dir_all(root.join("tree/sub")).unwrap();
         std::fs::write(root.join("tree/a"), b"alpha").unwrap();
         std::fs::write(root.join("tree/sub/b"), b"beta").unwrap();
@@ -824,7 +870,6 @@ mod tests {
         let one = tar_gz_of_file("x.bundle", b"PACK");
         untar_gz(&one, &root.join("one")).unwrap();
         assert_eq!(std::fs::read(root.join("one/x.bundle")).unwrap(), b"PACK");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

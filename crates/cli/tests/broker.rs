@@ -30,16 +30,25 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside")
 }
 
-/// A configuration and a state directory of this test process's own (HS-199): no test reads
-/// the caller's capabilities file or writes the trusted-capabilities file of whoever runs them.
-fn own_dirs() -> &'static Path {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("hostside-broker-test-xdg-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("config")).unwrap();
-        std::fs::create_dir_all(d.join("state")).unwrap();
-        d
-    })
+thread_local! {
+    static KEPT: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OWN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Holds `dir` until the thread that asked ends, and removes it then, a failing test's too:
+/// each test has a thread of its own. Its path.
+fn keep(dir: tempfile::TempDir) -> PathBuf {
+    let path = dir.path().to_path_buf();
+    KEPT.with(|k| k.borrow_mut().push(dir));
+    path
+}
+
+/// A configuration and a state directory of this test's own (HS-199): no test reads the caller's
+/// capabilities file or writes the trusted-capabilities file of whoever runs them. They are the
+/// thread's: a command run from a spawned task may get others, empty, so a test that writes a file
+/// there runs its commands from its own thread.
+fn own_dirs() -> PathBuf {
+    OWN.with(|o| o.borrow_mut().get_or_insert_with(|| keep(tempfile::Builder::new().prefix("xdg-").tempdir().unwrap())).clone())
 }
 
 /// The program, with [`own_dirs`] as its XDG configuration and state.
@@ -2785,8 +2794,8 @@ fn sent_to(sent: &Sent, method: &str, path: &str) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grants_for_limits_the_added_names_and_is_refused_without_one() {
-    let dir = std::env::temp_dir().join(format!("hostside-for-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let object =
         r#"{"name":"box","status":"running","grants":["git.fetch","tracker.read"],"own":[]}"#;
@@ -2851,8 +2860,8 @@ async fn grants_for_limits_the_added_names_and_is_refused_without_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_carries_the_limits_its_sandbox_has() {
-    let dir = std::env::temp_dir().join(format!("hostside-carry-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let now = now_secs();
     let object = json!({
@@ -2914,8 +2923,8 @@ async fn a_list_carries_the_limits_its_sandbox_has() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_and_up_send_the_limit_of_their_grants() {
-    let dir = std::env::temp_dir().join(format!("hostside-for-new-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let (sock, sent) = scripted(&dir, |method, path| {
         match (method, path) {
@@ -2950,8 +2959,8 @@ async fn new_and_up_send_the_limit_of_their_grants() {
 fn a_change_line_shows_the_limit_end_as_a_clock_time() {
     // The zone itself is unit-tested with fixed offsets (show.rs); here only that the line a change
     // prints carries the clock time of the limit's end.
-    let dir = std::env::temp_dir().join(format!("hostside-until-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let object = json!({"name": "box", "status": "running", "grants": ["tracker.read", "tracker.write"], "own": [], "until": {"tracker.write": "2026-12-19T13:07:00Z"}}).to_string();
     let (sock, _sent) = scripted(&dir, move |method, _| match method {
@@ -2982,8 +2991,8 @@ fn a_change_line_shows_the_limit_end_as_a_clock_time() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resume_that_writes_grants_out_carries_the_kept_limits() {
-    let dir = std::env::temp_dir().join(format!("hostside-for-resume-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let object = json!({
         "name": "box", "status": "stopped", "grants": ["tracker.write"], "own": [],
@@ -3023,8 +3032,8 @@ async fn a_resume_that_writes_grants_out_carries_the_kept_limits() {
 /// prints where, and its exit status, also when the broker refuses everything (HS-292).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commands_of_several_calls_ask_in_their_order() {
-    let dir = std::env::temp_dir().join(format!("hostside-order-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(dir.join("no")).unwrap();
     std::fs::write(dir.join("in"), b"x").unwrap();
     let object = r#"{"name":"box","status":"running","profiles":["deps"],"allow":["old.example.com"],"grants":["a","b"]}"#;

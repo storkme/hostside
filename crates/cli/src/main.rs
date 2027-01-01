@@ -3040,8 +3040,8 @@ mod tests {
     /// changed after the first use changes neither the approval's host nor the connection.
     #[test]
     fn the_socket_is_resolved_once_through_its_links() {
-        let dir = std::env::temp_dir().join(format!("hs-sock-once-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.sock"), "").unwrap();
         std::fs::write(dir.join("b.sock"), "").unwrap();
@@ -3053,7 +3053,6 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("b.sock"), dir.join("link.sock")).unwrap();
         assert_eq!(socket(&g), Ok(a.clone()), "resolved once");
         assert_eq!(approval_host(&g), Some(a));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3078,8 +3077,8 @@ mod tests {
     /// and a dangling link too, and refused when it is another user's.
     #[test]
     fn a_macs_socket_is_the_one_in_the_home_directory() {
-        let home = std::env::temp_dir().join(format!("hs-home-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let _guard = tempfile::tempdir().unwrap();
+        let home = _guard.path().join("d");
         let (dir, me) = (home.join(".hostside"), rustix::process::geteuid().as_raw());
         let sock = dir.join("api.sock");
         let none = home_socket(Some(&home), me).unwrap_err();
@@ -3114,7 +3113,6 @@ mod tests {
             assert!(e.contains("api.sock belongs to another user (uid 0)"), "{e}");
         }
         assert!(home_socket(None, me).unwrap_err().contains("HOME is not set"));
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

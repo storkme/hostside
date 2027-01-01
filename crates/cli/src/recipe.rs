@@ -1423,19 +1423,12 @@ mod tests {
         // nothing a terminal acts on: the escaping at `read_listing_from` turns the hostile
         // bytes into their written forms. Without it, the raw bytes reach the line and this
         // fails.
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!(
-            "sbx-recipe-esc-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch();
         std::fs::write(dir.join("recipe.toml"), RECIPE).unwrap();
         std::fs::write(dir.join("setup.sh"), SETUP).unwrap();
         let hostile = "pipe\x1b]0;p\u{9b}\u{202e}\u{200b}".to_string();
         fifo(&dir.join(&hostile), 0o644);
         let Err(lines) = read(&dir, "esc") else { panic!("a recipe with a FIFO in it is refused") };
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(lines.iter().any(|l| l.contains("\\x1B]0;p") && l.contains("\\u{9b}") && l.contains("\\u{202e}") && l.contains("\\u{200b}")), "the hostile name is reported, escaped: {lines:?}");
         assert!(lines.iter().all(|l| !l.contains('\x1b') && !l.contains('\u{9b}') && !l.contains('\u{202e}') && !l.contains('\u{200b}')), "no raw control, C1 or bidi byte reaches a line: {lines:?}");
     }
@@ -1528,7 +1521,6 @@ mod tests {
         assert_eq!(sorted[0].path, b"z");
     }
 
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Whether the file system takes a name that is not UTF-8: a Mac's (APFS) refuses to make one.
     const ANY_BYTES_IN_NAMES: bool = !cfg!(target_os = "macos");
@@ -1541,12 +1533,36 @@ mod tests {
 
     /// A fresh scratch directory under TMPDIR, with umask 0 for the modes the test sets. By its
     /// real path: a recipe directory is not reached through a link, and a Mac's TMPDIR has one.
-    fn scratch() -> std::path::PathBuf {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let p = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("recipe-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        p
+    pub(super) fn scratch() -> std::path::PathBuf {
+        let dir = Scratch(tempfile::Builder::new().prefix("recipe-").tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap());
+        let path = dir.0.path().to_path_buf();
+        KEPT.with(|k| k.borrow_mut().push(dir));
+        path
+    }
+
+    thread_local! {
+        /// The scratch directories of the test whose thread this is (each test has one of its own):
+        /// removed when it ends, a failing test's too.
+        static KEPT: std::cell::RefCell<Vec<Scratch>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A scratch directory that is removed when it is dropped: the directories a test left
+    /// without their write bit get it back first.
+    struct Scratch(tempfile::TempDir);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fn restore(dir: &Path) {
+                if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+                    return;
+                }
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    restore(&entry.path());
+                }
+            }
+            restore(self.0.path());
+        }
     }
 
     fn put(dir: &Path, rel: &str, mode: u32, content: &str) {

@@ -34,6 +34,7 @@ hostside-proto.workspace = true
 test-hooks = []
 
 [dev-dependencies]
+tempfile = "3"
 hostsided = { path = ".", features = ["test-hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 hyper = { workspace = true, features = ["server", "http1"] }

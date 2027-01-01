@@ -142,7 +142,8 @@ fn a_workspace_goes_through_the_program_and_back() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
-    let dir = std::env::temp_dir().join(format!("hb-{}", std::process::id()));
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     let (upper, work, sb) = (dir.join("upper"), dir.join("work"), dir.join("new/.sb"));
     for d in ["upper/etc", "work/sandbox", "work/.sb/cmd", "new/.sb/root/upper", "new/.sb/root/work", "new/sandbox"] {
         std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -194,5 +195,4 @@ fn a_workspace_goes_through_the_program_and_back() {
     assert!(!dir.join("new/sandbox/fresh").exists() && !sb.join("cmd").exists() && !import.exists());
     let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(sb.join("imported")).unwrap()).unwrap();
     assert_eq!(receipt, serde_json::json!({"sandbox": "sw-dev-4", "exported_at": "2026-12-22T21:00:00Z"}));
-    std::fs::remove_dir_all(&dir).unwrap();
 }

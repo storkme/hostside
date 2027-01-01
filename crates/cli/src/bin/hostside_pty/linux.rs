@@ -919,8 +919,8 @@ mod tests {
     #[test]
     fn private_dir_is_0700_and_socket_is_0600() {
         let _lock = UMASK_LOCK.lock().unwrap();
-        let base = std::env::temp_dir().join(format!("hs-pty-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         std::fs::create_dir(&base).unwrap();
         std::fs::set_permissions(&base, Permissions::from_mode(0o1700)).unwrap();
         check_socket_parent(&base).unwrap();
@@ -941,14 +941,13 @@ mod tests {
         }
         assert!(!sock.exists(), "SockGuard unlinks the socket on drop");
         assert!(!priv_dir.exists(), "SockGuard removes the private dir on drop");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn make_private_dir_cleans_up_on_verify_error() {
         let _lock = UMASK_LOCK.lock().unwrap();
-        let base = std::env::temp_dir().join(format!("hs-pty-sgid-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         std::fs::create_dir(&base).unwrap();
         if std::fs::set_permissions(&base, Permissions::from_mode(0o2700)).is_ok()
             && (lstat_path(&base).unwrap().st_mode & libc::S_ISGID) != 0
@@ -957,7 +956,6 @@ mod tests {
             assert!(err.to_string().contains("expected 0700"), "unexpected err: {err}");
             assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "failed make_private_dir must remove dir");
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -965,8 +963,8 @@ mod tests {
         // It makes directories, so another test's umask (0o177 while a socket
         // is bound) must not be in force: a base made 0600 cannot be entered.
         let _lock = UMASK_LOCK.lock().unwrap();
-        let base = std::env::temp_dir().join(format!("hs-pty-sym-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         let real = base.join("real");
         let link = base.join("link");
         let file = base.join("file");
@@ -983,14 +981,13 @@ mod tests {
         assert!(err.to_string().contains("not a directory"), "unexpected err: {err}");
         let err = check_socket_parent(&wide).unwrap_err();
         assert!(err.to_string().contains("sticky"), "unexpected err: {err}");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn accept_times_out_without_pty() {
         let _lock = UMASK_LOCK.lock().unwrap();
-        let base = std::env::temp_dir().join(format!("hs-pty-to-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let _guard = tempfile::tempdir().unwrap();
+        let base = _guard.path().join("d");
         std::fs::create_dir(&base).unwrap();
         std::fs::set_permissions(&base, Permissions::from_mode(0o1700)).unwrap();
         check_socket_parent(&base).unwrap();
@@ -1009,7 +1006,6 @@ mod tests {
         drop(_guard);
         assert!(!sock.exists());
         assert!(!priv_dir.exists());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

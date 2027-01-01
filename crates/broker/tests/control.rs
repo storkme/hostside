@@ -344,8 +344,8 @@ async fn the_refusals_and_the_idempotent_stop() {
 /// `--check-config` shows the socket (and refuses a uid that is not a user).
 #[test]
 fn the_control_socket_is_its_own_listener_by_config() {
-    let dir = std::env::temp_dir().join(format!("sbx-ctl-cfg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();
     let base = base_config("/run/hostside-runner/api.sock", d, 1000);
@@ -424,7 +424,6 @@ fn the_control_socket_is_its_own_listener_by_config() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr.contains("control: no such user"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The start refuses a control socket on a client's uid before it opens or
@@ -441,8 +440,8 @@ async fn the_start_refuses_a_control_socket_on_an_clients_uid() {
     } else {
         format!("\"{}\"", unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_str().unwrap())
     };
-    let dir = std::env::temp_dir().join(format!("sbx-ctl-uid-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();
     let (_fake, socket) = start_fake().await;
@@ -465,7 +464,6 @@ async fn the_start_refuses_a_control_socket_on_an_clients_uid() {
     let cfg = hostsided::config::Config::parse(&text("share_client_uid = true")).unwrap();
     let _running = hostsided::start(cfg).await.expect("allowed by share_client_uid");
     assert!(dir.join("control.sock").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The client, against the same broker: `ls` by socket and by config, the

@@ -29,16 +29,25 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside")
 }
 
-/// A configuration and a state directory of this test process's own (HS-199): no test reads
-/// the caller's capabilities file or writes the trusted-capabilities file of whoever runs them.
-fn own_dirs() -> &'static Path {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("hostside-build-test-xdg-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("config")).unwrap();
-        std::fs::create_dir_all(d.join("state")).unwrap();
-        d
-    })
+thread_local! {
+    static KEPT: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OWN_XDG: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Holds `dir` until the thread that asked ends, and removes it then, a failing test's too:
+/// each test has a thread of its own. Its path.
+fn keep(dir: tempfile::TempDir) -> PathBuf {
+    let path = dir.path().to_path_buf();
+    KEPT.with(|k| k.borrow_mut().push(dir));
+    path
+}
+
+/// A configuration and a state directory of this test's own (HS-199): no test reads the caller's
+/// capabilities file or writes the trusted-capabilities file of whoever runs them. They are the
+/// thread's: a command run from a spawned task may get others, empty, so a test that writes a file
+/// there runs its commands from its own thread.
+fn own_dirs() -> PathBuf {
+    OWN_XDG.with(|o| o.borrow_mut().get_or_insert_with(|| keep(tempfile::Builder::new().prefix("xdg-").tempdir().unwrap())).clone())
 }
 
 /// The program, with [`own_dirs`] as its XDG configuration and state.
@@ -93,9 +102,7 @@ static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// A recipe directory: `recipe.toml` as given, an executable `setup.sh`, and `files`.
 fn recipe(toml: &str, files: &[(&str, &str)]) -> PathBuf {
     // Its real path: a recipe directory is not reached through a link, and a Mac's has one.
-    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("build-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = keep(tempfile::Builder::new().prefix("build-").tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap());
     std::fs::write(dir.join("recipe.toml"), toml).unwrap();
     std::fs::write(dir.join("setup.sh"), "#!/bin/sh\nset -e\necho hi\n").unwrap();
     std::fs::set_permissions(dir.join("setup.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -797,10 +804,7 @@ async fn a_connection_that_cannot_be_made_is_exit_1() {
 /// `std::env::temp_dir()` may follow a long `$TMPDIR`. Its real path, as the client says it
 /// (`/tmp` is a link on a Mac).
 fn short_dir(tag: &str) -> PathBuf {
-    let dir = std::fs::canonicalize("/tmp").unwrap().join(format!("hs-cli-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    keep(tempfile::Builder::new().prefix(&format!("hs-cli-{tag}-")).tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap())
 }
 
 /// A socket file that nobody ever listened on. Not a listener bound and dropped: a child that another
@@ -822,7 +826,6 @@ async fn a_stale_socket_names_the_tunnel_and_the_broker() {
     let lines: Vec<&str> = o.stderr.lines().collect();
     assert_eq!(lines.first().copied().unwrap_or_default(), format!("hostside: cannot connect to the broker at {}: {} (pass --sock PATH or set HOSTSIDE_SOCK)", sock.display(), std::io::Error::from_raw_os_error(libc::ECONNREFUSED)), "{o:?}");
     assert_eq!(lines.get(1).copied().unwrap_or_default(), "  nothing is listening on this socket: if it is forwarded, over SSH or from a virtual machine, the forward is not running (start it again); on the host itself, check that hostsided is running", "{o:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The path is connected to as given; its printed form has its doubled separators collapsed (HS-133).
@@ -836,7 +839,6 @@ async fn a_doubled_slash_in_the_socket_path_prints_as_one() {
     assert_eq!(o.code, 1, "{o:?}");
     assert!(o.stderr.lines().next().is_some_and(|l| l.starts_with(&format!("hostside: cannot connect to the broker at {}:", sock.display()))), "{o:?}");
     assert!(!o.stderr.contains("//"), "{o:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A path that is not there is not a stale socket: the one line, with no hint (HS-133).
@@ -858,7 +860,6 @@ async fn a_regular_file_at_the_socket_path_keeps_the_one_line() {
     assert_eq!(o.code, 1, "{o:?}");
     assert!(o.stderr.contains(&format!("cannot connect to the broker at {}", sock.display())), "{o:?}");
     assert!(!o.stderr.contains("nothing is listening"), "{o:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The socket is looked for after the recipe: a bad recipe is exit 2 with none, and a good one
@@ -2245,7 +2246,7 @@ async fn up_refuses_what_it_cannot_start_from() {
     let sock = h.sock("assistant");
     // Not in a checkout.
     let plain = recipe(SIMPLE, &[]);
-    if std::process::Command::new("git").arg("-C").arg(&plain).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success()) {
+    if std::process::Command::new("git").arg("-C").arg(&*plain).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success()) {
         return; // TMPDIR is inside a checkout here
     }
     let o = hs_in(&sock, &plain, &["up"]).await;
@@ -2400,7 +2401,7 @@ async fn up_takes_the_nearest_checkout_and_no_git_location_variable() {
     assert!(o.stderr.starts_with(&no_recipe(&inner)), "{o:?}");
     // Outside any checkout, they do not make one.
     let plain = recipe(SIMPLE, &[]);
-    if std::process::Command::new("git").arg("-C").arg(&plain).args(["rev-parse", "--show-toplevel"]).env_remove("GIT_DIR").output().is_ok_and(|o| o.status.success()) {
+    if std::process::Command::new("git").arg("-C").arg(&*plain).args(["rev-parse", "--show-toplevel"]).env_remove("GIT_DIR").output().is_ok_and(|o| o.status.success()) {
         return; // TMPDIR is inside a checkout here
     }
     let o = hs_in_env(nowhere, &plain, &["up"], &env).await;
@@ -3251,7 +3252,7 @@ async fn an_environment_build_approval_is_of_its_checkout() {
     let plain = h.dir.join("own-build-plain");
     let env_dir = plain.join(".hostside/env");
     std::fs::create_dir_all(&env_dir).unwrap();
-    if std::process::Command::new("git").arg("-C").arg(&plain).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success()) {
+    if std::process::Command::new("git").arg("-C").arg(&*plain).args(["rev-parse", "--show-toplevel"]).output().is_ok_and(|o| o.status.success()) {
         return; // TMPDIR is inside a checkout here
     }
     std::fs::write(env_dir.join("recipe.toml"), toml).unwrap();

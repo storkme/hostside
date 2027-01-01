@@ -1939,7 +1939,8 @@ mod tests {
 
     #[test]
     fn a_part_file_that_cannot_be_told_from_another_is_removed_at_once() {
-        let part = std::env::temp_dir().join(format!("hostside-part-{}.part", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("x.part");
         fs::write(&part, b"").unwrap();
         let e = PartGuard::new(part.clone(), Err(io::Error::from_raw_os_error(libc::EIO))).err().unwrap();
         assert_eq!(e.to_string(), format!("{}: Input/output error (os error 5)", part.display()));

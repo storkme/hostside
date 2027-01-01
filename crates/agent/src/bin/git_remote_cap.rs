@@ -2145,7 +2145,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -2167,16 +2166,24 @@ mod tests {
         out
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = env::temp_dir().join(format!(
-            "hostside-git-remote-cap-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A test's own directory, removed when it is dropped, a failing test's too.
+    struct TestDir(tempfile::TempDir);
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TestDir {
+        TestDir(tempfile::Builder::new().prefix(&format!("{tag}-")).tempdir().unwrap())
     }
 
     #[test]
@@ -2724,7 +2731,6 @@ mod tests {
         // A shallow file that is not a list of ids is not guessed at.
         fs::write(&path, "not-an-oid\n").unwrap();
         assert!(read_shallow_file(&path).is_err());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2977,7 +2983,6 @@ mod tests {
         assert_eq!(http_failure_in(Some(&h.dir), push, response(upstream).unwrap()), "git.push git-receive-pack: HTTP 502: no");
         // A repository git cannot read config of: silent.
         assert_eq!(creator_hint(Some(&h.dir.join("absent")), "git.push"), None);
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3018,7 +3023,6 @@ mod tests {
         assert_ne!(why, Some("needs force"));
         assert_ne!(why, None);
         assert!(!["fetch first", "non-fast-forward", "already exists", "needs force", "stale info"].contains(&CANNOT_CHECK));
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3036,8 +3040,6 @@ mod tests {
         let by: BTreeMap<_, _> = results.into_iter().map(|r| (r.dst, r.outcome)).collect();
         assert_eq!(by["refs/heads/bot/good"], Err("HTTP 403 scope".to_string()));
         assert_eq!(by["refs/heads/bot/bad"], Err("non-fast-forward".to_string()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3062,8 +3064,6 @@ mod tests {
         assert_eq!(heads.len(), 1, "only the advertisement was asked for: no receive-pack POST");
         let text = String::from_utf8(output).unwrap();
         assert!(text.ends_with("error refs/heads/x fetch first\n\n"), "{text:?}");
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3095,10 +3095,9 @@ mod tests {
         let pack = |thin: bool| build_pack(Some(&dir), thin, std::slice::from_ref(&new), [old.clone()].iter()).unwrap();
         assert!(!pack_stands_alone(&pack(true)), "the pack was meant to be thin");
         assert!(pack_stands_alone(&pack(false)), "a pack for a server that said no-thin must stand alone");
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    fn thin_repo() -> (PathBuf, String, String) {
+    fn thin_repo() -> (TestDir, String, String) {
         let dir = temp_dir("thin");
         git_in(&dir, &["init", "-q"]);
         let body: String = (1..=400).map(|i| format!("line {i}\n")).collect();
@@ -3118,7 +3117,7 @@ mod tests {
         git_in(&empty, &["init", "-q"]);
         let mut child = Command::new("git")
             .arg("-C")
-            .arg(&empty)
+            .arg(&*empty)
             .args(["index-pack", "--stdin"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -3126,9 +3125,7 @@ mod tests {
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(pack).unwrap();
-        let ok = child.wait().unwrap().success();
-        let _ = fs::remove_dir_all(&empty);
-        ok
+        child.wait().unwrap().success()
     }
 
     /// One whole session against a stub receive-pack: the advertisement says `caps`; returns the
@@ -3182,8 +3179,6 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("ok refs/heads/x\n"), "{text:?}");
         let at = body.windows(4).position(|w| w == b"PACK").expect("a pack in the push");
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&sock_dir);
         body[at..].to_vec()
     }
 
@@ -3212,7 +3207,6 @@ mod tests {
             String::from_utf8(output).unwrap(),
             "unsupported\nerror refs/heads/x --atomic is not supported\nerror refs/heads/y --atomic is not supported\n\n"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3390,7 +3384,6 @@ mod tests {
             assert_eq!(session.fetch_blocker(), None, "{option}");
             assert!(!session.filter && session.depth.is_none());
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3419,7 +3412,6 @@ mod tests {
         let err = handle_session(&sock, &remote("a", "b"), &mut Cursor::new("fetch nonsense refs/heads/main\n\n"), &mut output)
             .unwrap_err();
         assert!(err.contains("malformed fetch command"), "{err}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     // --- push: an unforced update is a fast-forward, as it is for Git ---
@@ -3439,7 +3431,7 @@ mod tests {
     /// A repository with `base`, `child` (a fast-forward of base) and `other`
     /// (diverged from `child`), and a `stranger`: an id it does not hold.
     struct History {
-        dir: PathBuf,
+        dir: TestDir,
         base: String,
         child: String,
         other: String,
@@ -3480,7 +3472,6 @@ mod tests {
         // The same object where it already is needs no history either.
         let (sent, errors) = plan(&h, &[&format!("{}:refs/heads/bot/x", h.base)], &[("refs/heads/bot/x", &h.base)]);
         assert_eq!((sent.len(), errors.len()), (1, 0));
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3489,7 +3480,6 @@ mod tests {
         let (sent, errors) = plan(&h, &[&format!("{}:refs/heads/bot/x", h.child)], &[("refs/heads/bot/x", STRANGER)]);
         assert!(sent.is_empty());
         assert_eq!(errors, refs(&[("refs/heads/bot/x", "fetch first")]));
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3504,7 +3494,6 @@ mod tests {
         let tree = git_in(&h.dir, &["rev-parse", "HEAD^{tree}"]);
         let (_, errors) = plan(&h, &[&format!("{tree}:refs/heads/bot/x")], &[("refs/heads/bot/x", &h.child)]);
         assert_eq!(errors, refs(&[("refs/heads/bot/x", "needs force")]));
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3519,7 +3508,6 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let (sent, _) = plan(&h, &[&format!("+{}:refs/tags/v1", h.child)], &[("refs/tags/v1", &h.base)]);
         assert_eq!(sent.len(), 1);
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3541,7 +3529,6 @@ mod tests {
         let (sent, errors) = plan(&h, &[&format!("{}:refs/tags/v1", h.child)], &[("refs/tags/v1", &h.base)]);
         assert!(sent.is_empty());
         assert_eq!(errors, refs(&[("refs/tags/v1", "already exists")]));
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3553,7 +3540,6 @@ mod tests {
         let (sent, errors) = plan(&h, &specs, &remote);
         assert_eq!(sent, [(h.base.clone(), h.child.clone(), "refs/heads/bot/good".to_string())]);
         assert_eq!(errors, refs(&[("refs/heads/bot/bad", "non-fast-forward")]));
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     #[test]
@@ -3568,8 +3554,6 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].dst, "refs/heads/bot/x");
         assert_eq!(results[0].outcome, Err("non-fast-forward".to_string()));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&h.dir);
     }
 
     /// Serves one canned response a connection, and hands back each request's head.
@@ -3607,7 +3591,6 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(resp.status, 413);
         assert_eq!(read_capped(&mut resp.body, HTTP_BODY_MAX).unwrap(), b"too big!");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3648,7 +3631,6 @@ mod tests {
             text,
             "fetch\noption\npush\n\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n\n"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3690,7 +3672,6 @@ mod tests {
             String::from_utf8(output).unwrap(),
             format!("@refs/heads/trunk HEAD\n{A} refs/heads/trunk\n\n")
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3716,7 +3697,6 @@ mod tests {
             assert!(err.contains("scope"), "{err}");
             assert!(err.contains("acme/widget is not in this grant"), "{err}");
             assert!(output.is_empty(), "a refused list lists nothing");
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -3750,7 +3730,6 @@ mod tests {
             srv.join().unwrap();
             assert!(err.contains(why), "{err}");
             assert!(output.is_empty(), "nothing is listed from a response that did not end properly");
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -3776,7 +3755,6 @@ mod tests {
         srv.join().unwrap();
         let text = String::from_utf8(output).unwrap();
         assert_eq!(text, format!("{B} refs/heads/real\n\n"));
-        let _ = fs::remove_dir_all(&dir);
 
         // 2. The push report: an `ng` reason and an unpack status are one line each.
         let mut pkt = Vec::new();

@@ -22,10 +22,24 @@ fn pty_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hostside-pty")
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hs-pty-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).unwrap();
+/// A test's own directory, removed when it is dropped, a failing test's too.
+struct TestDir(tempfile::TempDir);
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+fn temp_dir(tag: &str) -> TestDir {
+    let dir = TestDir(tempfile::Builder::new().prefix(&format!("hs-pty-{tag}-")).tempdir().unwrap());
     // Sticky 01700 works regardless of ambient umask and whether tests run as root or non-root.
     std::fs::set_permissions(&dir, Permissions::from_mode(0o1700)).unwrap();
     dir
@@ -59,7 +73,7 @@ fn the_helper_runs_a_shell() {
         .unwrap();
     let actual_sock = wait_ready(&mut child);
     let priv_dir = actual_sock.parent().unwrap().to_path_buf();
-    assert_eq!(priv_dir.parent(), Some(dir.as_path()), "socket lives in a private dir under base dir");
+    assert_eq!(priv_dir.parent(), Some(&*dir), "socket lives in a private dir under base dir");
     let priv_name = priv_dir.file_name().unwrap().to_str().unwrap();
     assert!(
         priv_name.starts_with(".hostside-") && priv_name.len() == ".hostside-".len() + 6,
@@ -101,7 +115,6 @@ fn the_helper_runs_a_shell() {
     assert_eq!(child.wait().unwrap().code(), Some(3));
     assert!(!actual_sock.exists(), "the helper removed its socket");
     assert!(!priv_dir.exists(), "the helper removed its private dir");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A shell that lets go of its terminal and runs on: the helper stays running while
@@ -143,7 +156,6 @@ fn a_shell_that_lets_go_of_its_terminal() {
     assert_eq!(status.code(), Some(128 + libc::SIGHUP), "shell should be hung up with SIGHUP: {status:?}");
     assert!(!actual_sock.exists());
     assert!(!priv_dir.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -166,7 +178,6 @@ fn sigterm_before_connect_exits_cleanly_and_unlinks() {
     assert!(err.contains("stopped by signal") && err.contains("before anyone connected"), "{err}");
     assert!(!actual_sock.exists(), "socket removed after SIGTERM while waiting");
     assert!(!priv_dir.exists(), "private dir removed after SIGTERM while waiting");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -205,7 +216,6 @@ fn sigterm_during_session_hangs_up_shell() {
     assert_eq!(out.status.code(), Some(128 + libc::SIGHUP), "{out:?}");
     assert!(!actual_sock.exists());
     assert!(!priv_dir.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -220,7 +230,6 @@ fn accept_timeout_exits_124_and_unlinks() {
     assert_eq!(out.status.code(), Some(124), "{err}");
     assert!(err.contains("nobody connected"), "{err}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "socket and private dir removed on accept timeout");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -257,7 +266,6 @@ fn missing_command_exits_127_on_pty() {
     assert!(text.contains("hostside-helper: cannot run /nonexistent/hostside-no-such-bin"), "{text:?}");
     assert_eq!(child.wait().unwrap().code(), Some(127));
     assert!(!priv_dir.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -277,7 +285,6 @@ fn refuses_symlink_socket_parent() {
     assert_eq!(err.lines().count(), 1, "expected one line on stderr: {err:?}");
     assert!(err.contains("symlink"), "{err}");
     assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0, "nothing created through symlink");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -295,7 +302,6 @@ fn refuses_non_sticky_socket_parent() {
     assert_eq!(err.lines().count(), 1, "expected one line on stderr: {err:?}");
     assert!(err.contains("sticky"), "{err}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing created in unsafe parent");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -333,7 +339,6 @@ fn refuses_foreign_owner_and_non_sticky_root_parent() {
     assert_eq!(err.lines().count(), 1, "expected one line on stderr: {err:?}");
     assert!(err.contains("owned by uid 65534"), "{err}");
     assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -378,5 +383,4 @@ fn child_inherits_empty_signal_mask() {
     assert_eq!(status, Some(0), "{text:?}");
     assert!(text.contains("0000000000000000"), "expected empty SigBlk in child: {text:?}");
     assert_eq!(child.wait().unwrap().code(), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }

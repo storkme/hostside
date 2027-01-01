@@ -1742,7 +1742,8 @@ mod tests {
 
     #[test]
     fn reading_a_fifo_refuses_without_waiting_for_a_writer() {
-        let dir = std::env::temp_dir().join(format!("hostside-cmd-fifo-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("fifo"), rustix::fs::Mode::from_raw_mode(0o600)).unwrap();
         let parent = File::open(&dir).unwrap();
@@ -1751,7 +1752,6 @@ mod tests {
             tx.send(read_in(parent.as_raw_fd(), c"fifo").unwrap_err().raw_os_error()).unwrap();
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), Some(libc::EINVAL));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1776,7 +1776,6 @@ mod tests {
         }
         let results: Vec<_> = receivers.into_iter().map(|rx| rx.recv_timeout(std::time::Duration::from_secs(1))).collect();
         assert_eq!(results, vec![Ok(Some(libc::EINVAL)); 4]);
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1792,7 +1791,6 @@ mod tests {
         let (pipes, _cmd) = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("daemon log open blocked").unwrap();
         assert!(std::fs::metadata(path.join(".sb/daemon/log")).unwrap().is_file());
         drop(pipes);
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1970,7 +1968,6 @@ mod tests {
         reg.set_logs_max(560);
         running.finish(Exit::from_status(0, false, false, 1), true);
         assert_eq!(reg.all().iter().map(|c| c.id()).collect::<Vec<_>>(), ["running", "s5"]);
-        std::fs::remove_dir_all(&path).unwrap();
 
         // What is kept is the newest, whole: with a (100), b (60), c (1) newest first and 150 bytes,
         // a is kept, and b and c go: c is older than the first one past the bound, be it 1 byte.
@@ -1985,7 +1982,6 @@ mod tests {
         let pruned = reg.prune_with(KEEP, 150);
         assert_eq!(pruned.iter().map(|c| c.id()).collect::<Vec<_>>(), ["c", "b"], "the oldest first, both of them");
         assert_eq!(reg.all().iter().map(|c| c.id()).collect::<Vec<_>>(), ["a"]);
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     /// `wait_for` under a limit, on a thread of its own.
@@ -2062,12 +2058,24 @@ mod tests {
         conn.close();
     }
 
-    /// A scratch directory under /tmp, and its path (the test removes it).
-    fn scratch() -> (std::path::PathBuf, OwnedFd) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("hostside-agent-cmddir-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        std::fs::create_dir(&path).unwrap();
+    /// A scratch directory, removed with the value (a test's failing too), and the open directory.
+    struct Scratch(tempfile::TempDir);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    fn scratch() -> (Scratch, OwnedFd) {
+        let path = Scratch(tempfile::tempdir().unwrap());
         let fd = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(&path).unwrap();
         (path, OwnedFd::from(fd))
     }
@@ -2185,7 +2193,6 @@ mod tests {
         let pruned = reg.prune(KEEP);
         assert_eq!(pruned[0].id(), "p6", "the oldest by number goes first, not the one with the smallest clock");
         assert!(!pruned.iter().any(|c| c.id() == "new"));
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
@@ -2207,8 +2214,6 @@ mod tests {
         std::fs::write(cmds.0.join("odd"), b"file").unwrap();
         remove_in(cmds.1.as_raw_fd(), &CString::new("odd").unwrap()).unwrap();
         assert!(cmds.0.join("odd").exists(), "not a directory: left alone");
-        std::fs::remove_dir_all(&path).unwrap();
-        std::fs::remove_dir_all(&cmds.0).unwrap();
     }
 
     /// A pair of sockets as the agent and the host have them.
@@ -2537,7 +2542,6 @@ mod tests {
         assert_eq!(start, Start { started_ms: 1, seq: cmd.seq() });
         let md = std::fs::metadata(path.join("log")).unwrap();
         assert_eq!(md.permissions().mode() & 0o777, 0o600);
-        std::fs::remove_dir_all(&path).unwrap();
     }
     #[test]
     fn detached_command_continues_after_log_cap() {
@@ -2569,7 +2573,6 @@ mod tests {
         assert_eq!(cmd.bytes().unwrap(), 128);
         let disk: Exit = serde_json::from_slice(&std::fs::read(path.join("exit")).unwrap()).unwrap();
         assert_eq!(disk, exit);
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     /// Kills a test's escaped holder process on drop so a panic never leaks one.
@@ -2684,7 +2687,6 @@ mod tests {
         assert_eq!(on_disk, exit);
 
         holder.kill_now();
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2763,7 +2765,6 @@ mod tests {
         assert_eq!(on_disk, exit);
 
         holder.kill_now();
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2829,7 +2830,6 @@ mod tests {
         assert_eq!(on_disk, exit);
 
         holder.kill_now();
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2885,7 +2885,6 @@ mod tests {
         within(4, move || writer.join().expect("writer panicked"));
         let exit = cmd.exit().unwrap();
         assert_eq!((exit.exit_code, exit.code), (Some(0), Some(0)));
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2927,7 +2926,6 @@ mod tests {
         assert!(killed_at.elapsed() < std::time::Duration::from_millis(700), "added grace delay when streams closed: {:?}", killed_at.elapsed());
         let exit = cmd.exit().unwrap();
         assert_eq!((exit.exit_code, exit.signal.as_deref()), (Some(137), Some("SIGKILL")));
-        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2943,14 +2941,13 @@ mod tests {
 
     #[test]
     fn the_locate_of_an_empty_log() {
-        let (path, dir) = scratch();
+        let (_path, dir) = scratch();
         create_in(dir.as_raw_fd(), LOG, b"", 0o600).unwrap();
         let file = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap());
         let mut rd = LogReader::new(file);
         assert_eq!(rd.locate(0, 0).unwrap(), crate::cmdlog::Located { file_pos: 0, offset: 0, mid: None });
         assert_eq!(rd.locate(50, 0).unwrap(), crate::cmdlog::Located { file_pos: 0, offset: 0, mid: None });
         assert_eq!(rd.next_record(0).unwrap(), Next::Wait);
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     // ------------------------------------------------ the boot daemon (HS-58)
@@ -3016,23 +3013,21 @@ mod tests {
         // Root's, and 0600.
         let md = std::fs::metadata(path.join("log")).unwrap();
         assert_eq!(md.permissions().mode() & 0o777, 0o600);
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
     fn a_daemon_killed_by_a_signal_ends_with_it() {
-        let (path, dir) = scratch();
+        let (_path, dir) = scratch();
         let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
         let (cmd, reaper) = daemon_run(dir, log, "echo before; kill -9 $$");
         let (_, exit) = follow_all(&cmd, 0);
         joined(reaper);
         assert_eq!((exit.exit_code, exit.signal.as_deref()), (Some(137), Some("SIGKILL")));
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
     fn the_cap_ends_the_logging_and_the_daemon_goes_on() {
-        let (path, dir) = scratch();
+        let (_path, dir) = scratch();
         let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
         // More than the cap, then a line and a clean end: a daemon killed at the cap, or
         // blocked on a pipe nobody reads, would not get to its end.
@@ -3051,12 +3046,11 @@ mod tests {
         // It is no command: its end does not say the log was capped (the daemon is not a command).
         assert_eq!((done.exit_code, done.capped, done.log_full), (Some(0), None, None));
         assert_eq!(cmd.bytes().unwrap(), LOG_MAX);
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
     fn a_disk_without_room_ends_the_logging_and_the_daemon_goes_on() {
-        let (path, dir) = scratch();
+        let (_path, dir) = scratch();
         // /dev/full: every write is ENOSPC, as a workspace without room answers.
         let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
         let (cmd, reaper) = daemon_run(dir, full, "head -c 300000 /dev/zero | tr '\\0' x; head -c 300000 /dev/zero | tr '\\0' y >&2; echo done >&2; exit 4");
@@ -3072,12 +3066,11 @@ mod tests {
         });
         assert_eq!(cmd.exit().unwrap().exit_code, Some(4));
         assert_eq!(cmd.bytes().unwrap(), 0);
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
     fn a_process_the_daemon_left_holding_its_output_does_not_hold_the_exit() {
-        let (path, dir) = scratch();
+        let (_path, dir) = scratch();
         let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
         // `sleep 5` keeps the daemon's stdout open for five seconds after it has exited.
         let started = std::time::Instant::now();
@@ -3087,7 +3080,6 @@ mod tests {
         joined(reaper);
         assert_eq!(exit.exit_code, Some(3));
         assert_eq!(streams.iter().flat_map(|(_, p)| p.clone()).collect::<Vec<u8>>(), b"before\n");
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
@@ -3117,7 +3109,6 @@ mod tests {
         assert_eq!(seen, vec![0, 0]);
         let md = std::fs::metadata(path.join(".sb/daemon")).unwrap();
         assert_eq!(md.permissions().mode() & 0o777, 0o700);
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]
@@ -3142,12 +3133,11 @@ mod tests {
         // `attach` of the reserved id is the daemon's log or nothing, never a table's command
         // (the daemon is passed in, so no global is read).
         assert!(find_cmd(&state, DAEMON_ID, None).is_none());
-        let (dir_path, dir) = scratch();
+        let (_dir_path, dir) = scratch();
         let log = File::from(open_beneath(dir.as_raw_fd(), LOG, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600).unwrap());
         let (_pipes, daemon) = daemon_log_in(dir, log).unwrap();
         let found = find_cmd(&state, DAEMON_ID, Some(Arc::clone(&daemon))).unwrap();
         assert!(Arc::ptr_eq(&found, &daemon));
         assert!(find_cmd(&state, "c-1", Some(daemon)).is_none());
-        std::fs::remove_dir_all(&dir_path).unwrap();
     }
 }

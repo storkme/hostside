@@ -195,16 +195,24 @@ mod tests {
     use hostside_proto::frame::{self, Found};
     use hostside_proto::proto::ty;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hostside-gateway-test-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A test's own directory, removed when it is dropped, a failing test's too.
+    struct TestDir(tempfile::TempDir);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir(tempfile::Builder::new().prefix(&format!("{name}-")).tempdir().unwrap())
     }
 
     /// The port is the relay run by the agent: a request through it reaches what is behind the
@@ -243,7 +251,6 @@ mod tests {
         client.read_to_end(&mut out).unwrap();
         assert_eq!(out, resp);
         drop(cap);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The agent's relay thread blocks in `accept` (no polling): a stop wakes it, and the port
@@ -266,7 +273,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(closed, "the port still listens after the stop");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A port that is taken fails the start and leaves no socket node.
@@ -281,7 +287,6 @@ mod tests {
         let r = Cap::start_on(&sock, port, std::os::unix::fs::MetadataExt::uid(&md), std::os::unix::fs::MetadataExt::gid(&md), dial);
         assert!(r.is_err());
         assert!(!sock.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -362,6 +367,5 @@ mod tests {
         assert!(write_err.is_some(), "expected write error after TUNNEL_RST");
 
         drop(cap);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

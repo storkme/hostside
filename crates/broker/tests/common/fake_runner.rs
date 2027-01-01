@@ -1291,44 +1291,31 @@ fn want_boot_opts(v: &Value) -> Result<BootOpts, Response> {
     })
 }
 
-/// Removes what earlier runs of this helper left in the temp dir: a directory
-/// named exactly `{prefix}<pid>-<n>` whose pid is no longer a running process.
-/// Anything else, and anything of a live pid (this one included), stays.
-/// Without procfs (another OS, a stripped container) every pid would look dead,
-/// so then nothing is swept.
-fn sweep_dead_runs(prefix: &str) {
-    if !std::path::Path::new("/proc/self").exists() {
-        return;
+/// The fake's socket's path, the broker's `[runners.*].socket`, with the directory it is in:
+/// removed when this is dropped (the fake itself may be held by a task that is never ended).
+pub struct RunnerSock {
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for RunnerSock {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.path
     }
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else { continue };
-        let Some((pid, n)) = rest.split_once('-') else { continue };
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if !digits(pid) || !digits(n) || std::path::Path::new("/proc").join(pid).exists() {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(entry.path());
+}
+
+impl AsRef<std::path::Path> for RunnerSock {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
     }
 }
 
 /// Starts the fake on a fresh Unix socket; the path is the broker's `[runners.*].socket`.
-pub async fn start_fake() -> (FakeRef, std::path::PathBuf) {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static SWEEP: std::sync::Once = std::sync::Once::new();
-    // The directories are never removed (the callers get only the path), so a
-    // run clears the ones earlier runs left, once per process.
-    SWEEP.call_once(|| sweep_dead_runs("sbx-runner-"));
+pub async fn start_fake() -> (FakeRef, RunnerSock) {
+    let dir = tempfile::Builder::new().prefix("sbx-runner-").tempdir().unwrap();
+    let path = dir.path().join("api.sock");
     let f: FakeRef = Arc::new(Mutex::new(Fake::default()));
-    let dir = std::env::temp_dir().join(format!(
-        "sbx-runner-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("api.sock");
     let l = tokio::net::UnixListener::bind(&path).unwrap();
     let router = Router::new()
         .route("/v1/vms/{id}/open", axum::routing::post(open))
@@ -1336,7 +1323,7 @@ pub async fn start_fake() -> (FakeRef, std::path::PathBuf) {
         .layer(DefaultBodyLimit::max(1 << 20))
         .with_state(f.clone());
     tokio::spawn(async move { axum::serve(l, router).await });
-    (f, path)
+    (f, RunnerSock { path, _dir: dir })
 }
 
 async fn handle(

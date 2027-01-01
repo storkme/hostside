@@ -20,39 +20,25 @@ use hostside_addr::{self as address, AddressReason, Prefix};
 use crate::proxy::{Hooks, Limits};
 use crate::{Counters, NameCounters, Policy, Proxy, Rules, NAMES_MAX, OTHERS};
 
-/// Removes what earlier runs of this helper left in the temp dir: a directory
-/// named exactly `{prefix}<pid>-<n>` whose pid is no longer a running process.
-/// Anything else, and anything of a live pid (this one included), stays.
-/// Without procfs (another OS, a stripped container) every pid would look dead,
-/// so then nothing is swept.
-fn sweep_dead_runs(prefix: &str) {
-    if !std::path::Path::new("/proc/self").exists() {
-        return;
+/// A test's own directory, removed when it is dropped, a failing test's too.
+pub(crate) struct TestDir(tempfile::TempDir);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.0.path()
     }
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else { continue };
-        let Some((pid, n)) = rest.split_once('-') else { continue };
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if !digits(pid) || !digits(n) || std::path::Path::new("/proc").join(pid).exists() {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(entry.path());
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        self.0.path()
     }
 }
 
 /// A fresh directory under the temp dir, per use.
-pub(crate) fn temp_dir(tag: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static SWEEP: std::sync::Once = std::sync::Once::new();
-    // Not every test removes its directory; a run clears what earlier runs left.
-    SWEEP.call_once(|| sweep_dead_runs("hostside-proxy-proxy-"));
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("hostside-proxy-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+pub(crate) fn temp_dir(tag: &str) -> TestDir {
+    TestDir(tempfile::Builder::new().prefix(&format!("{tag}-")).tempdir().unwrap())
 }
 
 /// The limits a test runs with: short enough to be tried.
@@ -277,6 +263,8 @@ struct Harness {
     path: PathBuf,
     server: Server,
     asked: Asked,
+    /// The socket's directory: removed with the harness, after the rest.
+    _dir: TestDir,
 }
 
 impl Harness {
@@ -285,14 +273,15 @@ impl Harness {
     }
 
     async fn start_with(behaviour: Behaviour, mut policy: Policy, resolve: Resolve, extra: &'static [&'static str], rules: Rules) -> Harness {
-        let path = temp_dir("proxy").join("v.sock_1080");
+        let dir = temp_dir("proxy");
+    let path = dir.join("v.sock_1080");
         let server = Server::start(behaviour).await;
         // The server's port is on the policy's.
         policy.ports.push(server.port);
         let asked = Asked::default();
         let hooks = Hooks { resolve, judge: Arc::new(judge_allowing(extra)), limits: short_limits() };
         let proxy = Proxy::bind_for_test(&path, policy, rules, hooks).await.unwrap();
-        Harness { proxy, path, server, asked }
+        Harness { proxy, path, server, asked, _dir: dir }
     }
 
     /// The echo server, the policy with every test name on it, the test
@@ -307,7 +296,6 @@ impl Harness {
     async fn shutdown(self) {
         self.proxy.shutdown().await;
         self.server.task.abort();
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -661,7 +649,8 @@ async fn rst_each_way() {
     h.shutdown().await;
 
     // The outside's.
-    let path = temp_dir("proxy").join("v.sock_1080");
+    let dir = temp_dir("proxy");
+    let path = dir.join("v.sock_1080");
     let server = Server::start(Behaviour::ResetAfter(1)).await;
     let (resolve, _) = resolver();
     let hooks = Hooks { resolve, judge: Arc::new(judge_allowing(&[])), limits: short_limits() };
@@ -727,7 +716,8 @@ async fn backpressure() {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
     // The outside's way: the server floods; the guest reads nothing.
-    let path = temp_dir("proxy").join("v.sock_1080");
+    let dir = temp_dir("proxy");
+    let path = dir.join("v.sock_1080");
     let server = Server::start(Behaviour::Flood).await;
     let (resolve, _) = resolver();
     let hooks = Hooks { resolve, judge: Arc::new(judge_allowing(&[])), limits: short_limits() };
@@ -758,7 +748,8 @@ async fn backpressure() {
     server.task.abort();
 
     // The guest's way: the server reads nothing; the guest writes without end.
-    let path = temp_dir("proxy").join("v.sock_1080");
+    let dir = temp_dir("proxy");
+    let path = dir.join("v.sock_1080");
     let server = Server::start(Behaviour::Silent).await;
     let (resolve, _) = resolver();
     let hooks = Hooks { resolve, judge: Arc::new(judge_allowing(&[])), limits: short_limits() };
@@ -870,7 +861,8 @@ async fn a_wildcard_entry_matches_under_its_suffix() {
 /// reply, and nothing is connected to.
 #[tokio::test]
 async fn set_policy_fails_a_connection_in_its_handshake() {
-    let path = temp_dir("proxy").join("v.sock_1080");
+    let dir = temp_dir("proxy");
+    let path = dir.join("v.sock_1080");
     let server = Server::start(Behaviour::Echo).await;
     // The lookup is held until the test lets it go. It runs on a blocking
     // thread, so it may wait on a condition variable there; the test's side
@@ -921,7 +913,6 @@ async fn set_policy_fails_a_connection_in_its_handshake() {
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap(), 0x00);
     proxy.shutdown().await;
     server.task.abort();
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// At most 64 connections at once, handshakes counted; past it a
@@ -988,7 +979,6 @@ async fn shutdown_closes_every_tunnel_and_stops_listening() {
     assert!(UnixStream::connect(&path).await.is_err(), "nothing listens");
     until(|| server.seen_reset()).await;
     server.task.abort();
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// HS-111: a granted tunnel's record carries its name, port, outcome and bytes each way; one
@@ -1042,10 +1032,9 @@ async fn a_granted_tunnel_s_record_has_its_bytes_and_the_shutdown_finalizes_an_o
     assert_eq!(page.connections[1]["port"], serde_json::Value::Null);
     assert_eq!(page.total.as_ref().unwrap()["count"], 0);
     assert!(!page.more);
-    let Harness { proxy, server, path, .. } = h;
+    let Harness { proxy, server, .. } = h;
     drop(proxy);
     server.task.abort();
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// A listener made by someone else (the runner's fd 3): served, and the
@@ -1060,7 +1049,6 @@ async fn from_listener_serves_anothers_socket() {
     assert_eq!(ask(&mut s, "other.com", 443).await, 0x02);
     proxy.shutdown().await;
     assert!(path.exists(), "not this proxy's to remove");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// What is logged: words and counts, never a name, an address or a byte
@@ -1109,7 +1097,8 @@ fn the_log_has_words_and_counts_only() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     {
         runtime.block_on(async {
-            let path = temp_dir("log").join("v.sock_1080");
+            let dir = temp_dir("log");
+            let path = dir.join("v.sock_1080");
             let server = Server::start(Behaviour::Echo).await;
             let (resolve, _) = resolver();
             let hooks = Hooks { resolve, judge: Arc::new(judge_allowing(&[])), limits: short_limits() };
@@ -1131,7 +1120,6 @@ fn the_log_has_words_and_counts_only() {
             assert_eq!(names["private.com"].refused.get("address_rule"), Some(&1));
             proxy.shutdown().await;
             server.task.abort();
-            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         })
     }
     let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();

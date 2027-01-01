@@ -242,7 +242,8 @@ mod tests {
 
     #[test]
     fn only_kvms_clock_is_taken() {
-        let dir = std::env::temp_dir().join(format!("hostside-clock-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         let (class, dev) = (dir.join("class"), dir.join("dev"));
         assert!(open(&class, &dev).is_none(), "a kernel without ptp");
         std::fs::create_dir_all(class.join("ptp0")).unwrap();
@@ -255,7 +256,6 @@ mod tests {
         assert!(open(&class, &dev).is_none(), "no device for it");
         std::fs::write(dev.join("ptp1"), "").unwrap();
         assert!(open(&class, &dev).is_some());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -217,7 +217,8 @@ async fn read_cap_is_the_statuss_stream_cap_at_most_the_agents_64_mib() {
 async fn read_cap_of_a_status_without_a_cap_is_none_and_of_an_unreadable_one_an_error() {
     use hostside_client::api::Error as ApiError;
     // Short: a socket's path is at most 108 bytes.
-    let dir = std::env::temp_dir().join(format!("hs-status-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let stand_in = |file: &str, answer: Option<(&'static str, &'static str)>| {
         let sock = dir.join(file);
@@ -268,7 +269,6 @@ async fn read_cap_of_a_status_without_a_cap_is_none_and_of_an_unreadable_one_an_
         Err(Error::Unanswered(e)) => assert!(e.to_string().contains("did not answer"), "{e}"),
         other => panic!("{other:?}"),
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A fetch's bundle is read whole, so it is held to the broker's own cap on a file read,

@@ -508,8 +508,8 @@ mod tests {
     /// past 0 with no start is not the proxy's.
     #[test]
     fn a_final_total_of_nothing_omitted_is_whole_and_answered_as_no_total() {
-        let dir = std::env::temp_dir().join(format!("hostside-runner-records-zero-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let mut c = Collected::on();
         c.merge(&page(vec![row(1, json!("example.com"), json!("both_fin"))], true));
@@ -531,7 +531,6 @@ mod tests {
         let mut c = Collected::on();
         c.merge(&json!({"connections": [], "more": false, "total": {"count": 2, "at_ms": null, "egress_bytes": 0, "ingress_bytes": 0, "duration_ms": 0}}));
         assert!(c.lost(), "{c:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The route's one answer with every place taken by a longest record (a 253-byte host, the
@@ -539,8 +538,8 @@ mod tests {
     /// answer (`ANSWER_MAX`, 16 MiB): about 1.8 MiB, over the 1 MiB once documented for it.
     #[test]
     fn the_answer_of_4096_longest_records_is_under_the_brokers_bound() {
-        let dir = std::env::temp_dir().join(format!("hostside-runner-records-size-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let longest = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
         assert_eq!(longest.len(), 253);
@@ -557,13 +556,12 @@ mod tests {
         let bytes = answer.to_string().len();
         assert!(bytes < ANSWER_MAX, "{bytes} bytes: under the broker's bound");
         assert!((1 << 20) < bytes && bytes < (2 << 20), "{bytes} bytes: over 1 MiB, under 2");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_file_is_private_whole_and_read_back() {
-        let dir = std::env::temp_dir().join(format!("hostside-runner-records-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let mut c = Collected::on();
         c.merge(&page(vec![row(1, json!("example.com"), json!("both_fin"))], false).merged_dropped(vec![]));
@@ -595,6 +593,5 @@ mod tests {
         // A file of another session is not this one's.
         write(&dir, 9, &c).unwrap();
         assert_eq!(answer(&dir, 10, true)["lost"], true);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

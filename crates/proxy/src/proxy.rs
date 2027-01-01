@@ -995,7 +995,6 @@ mod tests {
         assert!(runtime.block_on(Proxy::bind(&path, None, Policy::default(), Rules::default())).is_err());
         runtime.block_on(proxy.shutdown());
         assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
 }

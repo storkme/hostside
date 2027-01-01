@@ -22,3 +22,6 @@ serde_json.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 hostside-proto.workspace = true
 serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

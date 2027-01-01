@@ -256,7 +256,8 @@ mod tests {
     fn gnu_tar_extracts() {
         use std::process::Command;
         if !Command::new("tar").arg("--version").output().is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"tar (GNU tar)")) { eprintln!("GNU tar unavailable; skipping interoperability test"); return; }
-        let dir = std::env::temp_dir().join(format!("hostside-writer-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         let archive = dir.join("test.tar.gz"); std::fs::write(&archive, build()).unwrap();
         assert!(Command::new("tar").arg("-tvf").arg(&archive).output().unwrap().status.success());
@@ -266,7 +267,6 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("root/unaligned")).unwrap(), odd);
         let mut expected = vec![0; 205000]; for i in 0..200 { expected[i * 1024..i * 1024 + 512].fill(b'x'); }
         assert_eq!(std::fs::read(dir.join("root/sparse")).unwrap(), expected);
-        std::fs::remove_dir_all(dir).unwrap();
     }
     /// Offsets past octal's 8 GiB: five segments, so one is in an extension block.
     #[test]
@@ -281,7 +281,8 @@ mod tests {
         w.append(&entry(b"work/disk", Kind::File { size: 20 * G, data }), &mut Cursor::new(vec![b'x'; 5 * 512])).unwrap();
         w.finish().unwrap();
         if !Command::new("tar").arg("--version").output().is_ok_and(|o| o.stdout.starts_with(b"tar (GNU tar)")) { eprintln!("GNU tar unavailable; skipping"); return; }
-        let dir = std::env::temp_dir().join(format!("hostside-writer-big-{}", std::process::id()));
+        let _guard = tempfile::tempdir().unwrap();
+        let dir = _guard.path().join("d");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("t.gz"), &out).unwrap();
         assert!(Command::new("tar").arg("-xzf").arg(dir.join("t.gz")).arg("-C").arg(&dir).status().unwrap().success());
@@ -293,6 +294,5 @@ mod tests {
             f.read_exact_at(&mut b, g * G).unwrap();
             assert!(b[..512].iter().all(|&x| x == b'x') && b[512] == 0, "{g} GiB");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

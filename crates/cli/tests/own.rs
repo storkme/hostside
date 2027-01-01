@@ -21,6 +21,8 @@ struct Rig {
     dir: PathBuf,
     sock: PathBuf,
     seen: Seen,
+    /// Removes `dir` when the rig is dropped, a failing test's too.
+    _tmp: tempfile::TempDir,
 }
 
 /// The caller's own file of these tests: a capability keyed by a helper, one by a variable, and
@@ -74,8 +76,12 @@ impl Rig {
 
     /// A rig whose fake broker answers as `answer` says.
     fn with_broker(tag: &str, answer: impl Fn(&str, &str) -> Option<(u16, String)> + Send + 'static) -> Rig {
-        let dir = std::env::temp_dir().join(format!("hostside-own-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        Rig::with_broker_in(tempfile::Builder::new().prefix(&format!("own-{tag}-")).tempdir().unwrap(), answer)
+    }
+
+    /// `with_broker`, in a directory the caller made: it is removed with the rig.
+    fn with_broker_in(tmp: tempfile::TempDir, answer: impl Fn(&str, &str) -> Option<(u16, String)> + Send + 'static) -> Rig {
+        let dir = tmp.path().to_path_buf();
         fs::create_dir_all(dir.join("config/hostside")).unwrap();
         let sock = dir.join("broker.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -95,7 +101,7 @@ impl Rig {
         // here open a moment longer, and a file open for writing cannot be executed ("Text file busy").
         fs::write(&helpers, format!("[helpers.test]\ncommand = ['/bin/sh', '{}']\n[helpers.marker2]\ncommand = ['/bin/sh', '{}']\n[helpers.failing]\ncommand = ['/bin/sh', '{}']\n", helper.display(), other.display(), failing.display())).unwrap();
         fs::set_permissions(&helpers, fs::Permissions::from_mode(0o600)).unwrap();
-        Rig { dir, sock, seen }
+        Rig { dir, sock, seen, _tmp: tmp }
     }
 
     fn mine(&self) -> PathBuf {
@@ -163,12 +169,6 @@ impl Rig {
 
     fn trusted(&self) -> String {
         fs::read_to_string(self.dir.join("state/hostside/trusted-capabilities")).unwrap_or_default()
-    }
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -646,7 +646,8 @@ fn fake_broker(listener: UnixListener, answer: impl Fn(&str, &str) -> Option<(u1
 /// on one command line is a usage error naming it.
 #[test]
 fn grants_add_and_remove_and_one_name_two_ways() {
-    let dir = std::env::temp_dir().join(format!("hostside-own-edit-{}", std::process::id()));
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("broker.sock");
@@ -698,7 +699,6 @@ fn grants_add_and_remove_and_one_name_two_ways() {
     assert_eq!(seen.lock().unwrap().len(), before, "nothing asked of the broker");
     let both = invoke(&["grants", "box", "--add", "x", "--grant", "y"]);
     assert_eq!(both.status.code(), Some(2), "{}", String::from_utf8_lossy(&both.stderr));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1401,13 +1401,13 @@ fn approval_is_remembered_only_after_host_accepts_create_or_resume() {
 /// sandbox exists: do not report the start as failed, and print one warning line to stderr.
 #[test]
 fn remember_failure_after_acceptance_warns_without_failing_the_start() {
-    let dir = std::env::temp_dir().join(format!("hostside-own-warn-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let tmp = tempfile::Builder::new().prefix("own-warn-").tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let trust = dir.join("state/hostside/trusted-capabilities");
     let target = dir.join("target-after");
     let trust_for_broker = trust.clone();
     let target_for_broker = target.clone();
-    let rig = Rig::with_broker("warn", move |method, path| match (method, path) {
+    let rig = Rig::with_broker_in(tmp, move |method, path| match (method, path) {
         ("GET", "/v1/status") => Some((200, STATUS.into())),
         ("GET", "/v1/environments/e") => Some((200, r#"{"name":"e","sandbox":{"grants":["repo.push"]}}"#.into())),
         ("GET", "/v1/sandboxes/box") => Some((200, r#"{"name":"box","status":"stopped","persistent":true,"grants":["repo.push"],"own":["repo.push"]}"#.into())),

@@ -13,8 +13,8 @@ fn threads() -> usize {
 #[test]
 fn connects_to_a_full_queue_fail_in_the_caller_and_leave_no_thread() {
     use socket2::{Domain, SockAddr, Socket, Type};
-    let path = std::env::temp_dir().join(format!("cmq-{}", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::Builder::new().prefix("cmq-").tempdir().unwrap();
+    let path = dir.path().join("s");
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
     listener.bind(&SockAddr::unix(&path).unwrap()).unwrap();
     listener.listen(0).unwrap(); // and nobody accepts
@@ -36,5 +36,4 @@ fn connects_to_a_full_queue_fail_in_the_caller_and_leave_no_thread() {
         assert!(e.contains("cannot connect"), "{e}");
     }
     assert_eq!(threads(), before, "a timed-out connect left a thread");
-    let _ = std::fs::remove_file(&path);
 }

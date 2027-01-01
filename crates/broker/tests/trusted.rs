@@ -373,8 +373,8 @@ async fn a_trusted_clients_written_counts_hold() {
 // ---- --check-config ----
 
 fn check(extra: &str) -> (Option<i32>, String, String) {
-    let dir = std::env::temp_dir().join(format!("sbx-trusted-{}-{}", std::process::id(), extra.len()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = tempfile::tempdir().unwrap();
+    let dir = _guard.path().join("d");
     std::fs::create_dir_all(&dir).unwrap();
     let uid = unsafe { libc::getuid() };
     let text = format!(
@@ -383,9 +383,7 @@ fn check(extra: &str) -> (Option<i32>, String, String) {
     );
     let path = dir.join("config.toml");
     std::fs::write(&path, text).unwrap();
-    let out = check_config(&path);
-    let _ = std::fs::remove_dir_all(&dir);
-    out
+    check_config(&path)
 }
 
 fn client_table(name: &str, lines: &str) -> String {

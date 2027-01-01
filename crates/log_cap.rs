@@ -55,7 +55,8 @@ mod log_cap_tests {
     #[test]
     fn a_long_log_keeps_its_last_lines_and_goes_on() {
         use std::io::Write;
-        let path = std::env::temp_dir().join(format!("hostside-log-cap-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
         let mut log = std::fs::OpenOptions::new().read(true).append(true).create_new(true).open(&path).unwrap();
         for n in 0..100 {
             writeln!(log, "line {n:03}").unwrap();
@@ -71,6 +72,5 @@ mod log_cap_tests {
         super::cut(&log, 10, 8).unwrap();
         log.write_all(b"after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "three\nafter\n");
-        std::fs::remove_file(&path).unwrap();
     }
 }

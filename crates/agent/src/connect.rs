@@ -295,7 +295,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener};
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     use hostside_proto::frame::{self, Found};
@@ -318,16 +318,24 @@ mod tests {
         (conn, reader, host)
     }
 
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hostside-connect-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A test's own directory, removed when it is dropped, a failing test's too.
+    struct TestDir(tempfile::TempDir);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir(tempfile::Builder::new().prefix(&format!("{name}-")).tempdir().unwrap())
     }
 
     fn read_error(host: &mut Stream) -> ProtoError {
@@ -388,7 +396,6 @@ mod tests {
         drop(host);
         relay_t.join().unwrap();
         srv.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -488,7 +495,6 @@ mod tests {
             assert_eq!(read_error(&mut host).code, code::BAD_REQUEST);
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -519,7 +525,6 @@ mod tests {
         assert_eq!(err.0, code::REFUSED);
         assert!(err.1.contains("agent itself"), "{err:?}");
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -585,7 +590,6 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2), "{diag}");
 
         drop(held);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     extern "C" fn on_usr1(_: libc::c_int) {}
@@ -677,7 +681,6 @@ mod tests {
         let s = connect_unix_timeout(sock_path.to_str().unwrap(), Duration::from_secs(3)).unwrap();
         assert_eq!(sndtimeo(&s), (0, 0), "with signals arriving");
         drop(_guard);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -715,6 +718,5 @@ mod tests {
         assert!(elapsed >= timeout, "elapsed {elapsed:?}");
 
         drop(held);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

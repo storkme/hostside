@@ -129,7 +129,7 @@ async fn the_fake_answers_as_the_runner_where_it_did_not() {
     let name = h.create(ME, json!({"persistent": true})).await;
     let vm = h.vm_id(&name);
     let ask = |method: &'static str, path: String, body: Option<Value>| {
-        let socket = h.socket.clone();
+        let socket = h.socket.to_path_buf();
         async move {
             let mut req = Req::new(method, &path);
             if let Some(b) = &body {

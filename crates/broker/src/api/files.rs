@@ -17,8 +17,7 @@ use tracing::info;
 /// `PUT …/files`: an upload into a running session.
 pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: Body) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
-    if crate::net_grants::now(&app.cfg, &row).union == Profile::AllowAll {
+    if crate::net_grants::now(&app.cfg(), &row).union == Profile::AllowAll {
         return Err(BrokerError::refused(
             "files can't be written while the network is allow-all",
         ));
@@ -32,7 +31,6 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
     // this sandbox refuses a switch to `allow-all` under the row's lock, and the row's
     // profile is read under that lock below, before the guest is written to.
     let _active = app.upload_active(row.id);
-    let max = app.cfg.limits.upload_max_bytes;
     // Uploads to one sandbox take turns among themselves (`upload_turn`), and a body
     // is read only by the one whose turn it is: a body is kept in memory until the
     // guest has it, and the guest sets that pace, so each sandbox holds one body at
@@ -42,18 +40,21 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
     // fewer than that with another sandbox to upload to. It holds only against a
     // client that keeps sending bodies for sandboxes it has since stopped or deleted.
     let _upload = app.upload_turn(row.id).await;
-    let _room = ctx.uploads.clone().acquire_owned().await.map_err(|_| BrokerError::internal())?;
+    let _room = ctx.uploads.take().await;
+    // The body's limits and checks by the version in force once its turn and place came.
+    let cfg = app.cfg();
+    let max = cfg.limits.upload_max_bytes;
     let data = body_bytes(body, max, &format!("uploads are capped at {max} bytes")).await?;
     meta.bytes_in = data.len() as u64;
     let (app2, d, cap) = (
         app.clone(),
         data.clone(),
-        app.cfg.limits.upload_unpacked_max_bytes,
+        cfg.limits.upload_unpacked_max_bytes,
     );
     // By default an upload is taken with a secret shape in it, and its audit row names
     // the first one found; a client with `uploads_secret_check` on is refused. The
     // other checks are the same for both.
-    let check = a.uploads_secret_check;
+    let check = cfg.client(&ctx.client).uploads_secret_check;
     let found: Option<rules::FoundShape> = tokio::task::spawn_blocking(move || {
         if check {
             app2.secrets.check_targz(&d, cap).map(|()| None)
@@ -72,7 +73,10 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
     let (row, sid) = {
         let (_held, row) = locked(ctx, &row).await?;
         let sid = session(&row)?;
-        if crate::net_grants::now(&app.cfg, &row).union == Profile::AllowAll {
+        // The row judged and the taint written by the version in force under the turn.
+        let cfg = app.cfg();
+        let a = cfg.client(&ctx.client);
+        if crate::net_grants::now(&cfg, &row).union == Profile::AllowAll {
             return Err(BrokerError::refused(
                 "files can't be written while the network is allow-all",
             ));
@@ -80,7 +84,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
         // Recorded before the write, so one that fails part-way still counts.
         if a.uploads_taint && app.db().taint(row.id)? {
             info!(client = %ctx.client, sandbox = %row.name, "tainted: an upload from its client");
-            let off_deny = app.off_deny_all(&row);
+            let off_deny = crate::App::off_deny_all(&cfg, &row);
             // The menu's grants alone: a granted name of the client's is no menu grant, egress or not
             // (proposal 0016, `R-88`).
             if off_deny || a.has_egress_grant(&row.menu_grants()) {
@@ -89,7 +93,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query, body: B
                 } else {
                     "an upload while holding an egress grant"
                 };
-                let whole = crate::net_grants::now(&app.cfg, &row);
+                let whole = crate::net_grants::now(&cfg, &row);
                 app.tainted_open(&ctx.client, &row.name, &whole.list, &whole.names, how);
             }
         }
@@ -179,7 +183,7 @@ pub(super) async fn get(ctx: &Ctx, meta: &mut Meta, row: Row, q: &Query) -> Resu
         .timed("files", async { unless_gone(&meta.hangup, opened).await })
         .await
         .unwrap_or_else(|| Err(BrokerError::client_gone()))?;
-    let cap = app.cfg.limits.stream_byte_cap;
+    let cap = app.cfg().limits.stream_byte_cap;
     if size > cap {
         return Err(BrokerError::too_large(format!("the file is over the broker's limit of {cap} bytes")));
     }

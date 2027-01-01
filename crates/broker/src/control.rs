@@ -111,7 +111,8 @@ async fn to_its_end(
 /// runner's or the guest's side.
 async fn list(app: &Arc<App>) -> Result<Response, BrokerError> {
     let rows = app.db().list_active_all()?;
-    let all: Vec<Value> = rows.iter().map(|r| controlled(app, r)).collect();
+    let cfg = app.cfg();
+    let all: Vec<Value> = rows.iter().map(|r| controlled(&cfg, r)).collect();
     Ok(Json(json!({"sandboxes": all})).into_response())
 }
 
@@ -166,7 +167,7 @@ async fn delete_environment(app: &Arc<App>, client: &str, name: &str, body: Body
 }
 
 /// A sandbox as the control socket shows one.
-fn controlled(app: &App, r: &Row) -> Value {
+fn controlled(cfg: &Config, r: &Row) -> Value {
     let mut o = json!({
         "name": r.name,
         "client": r.client,
@@ -197,7 +198,7 @@ fn controlled(app: &App, r: &Row) -> Value {
         o["own"] = json!(own);
     }
     // The whole network, every grant's, by the key rule (SPEC.md, *Profiles that compose*).
-    let whole = crate::net_grants::now(&app.cfg, r);
+    let whole = crate::net_grants::now(cfg, r);
     profiles::with_keys(o, &whole.list, &whole.names)
 }
 
@@ -353,8 +354,10 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
     } else {
         row
     };
-    // The whole network, every grant's (proposal 0019): a revoke removes them all.
-    let prev_net = network_before(app, row);
+    // The whole network, every grant's (proposal 0019): a revoke removes them all. Its records
+    // by one version, read under the turn.
+    let cfg = app.cfg();
+    let prev_net = network_before(&cfg, row);
     let prev_grants = row.grant_names();
     // The names of the client's own capabilities the session has (proposal 0013): the runner takes
     // them back with the grants, and the answer and the audit row name them when there were any.
@@ -459,7 +462,7 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
         // call and the sweep had not recorded it (HS-97). Its end is recorded now, as its own,
         // and the revoke is a stopped sandbox's: the revoked state is already written, and the
         // end's own transaction cleared the names (`Db::forget_own_if_revoked`).
-        let changed = audit_revoked(app, row);
+        let changed = audit_revoked(app, &cfg, row);
         info!(client = %row.client, sandbox = %row.name, "revoked (the guest had ended before the sweep saw it)");
         answer["status"] = json!("stopped");
         answer["changed"] = json!(changed);
@@ -472,12 +475,12 @@ async fn revoke_running(app: &Arc<App>, row: &Row, retry: bool) -> Result<Respon
             if app.row(row.id).is_ok_and(|now| now.status != "running") {
                 // The runner no longer has the guest (the stop marked it `gone`): nothing holds
                 // the access, and the row is closed, as a stopped sandbox's revoke leaves it.
-                audit_revoked(app, row);
+                audit_revoked(app, &cfg, row);
             } else {
                 // Still owed, to the sweep: the guest may hold what the row says is gone (HS-294).
                 app.revoke_owed.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Owed::Failed);
                 if !(retry && failure.is_some()) {
-                    app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(app, row));
+                    app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(&cfg, row));
                 }
             }
             return Err(BrokerError::upstream(format!(
@@ -546,7 +549,7 @@ async fn revoke_stopped(app: &Arc<App>, row: &Row) -> Result<Response, BrokerErr
             app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_applied(row));
             false
         }
-        LostBoot::None => audit_revoked(app, row),
+        LostBoot::None => audit_revoked(app, &app.cfg(), row),
     };
     // The names it cleared from the row, as a running sandbox's revoke names what it took.
     Ok(with_own_removed(
@@ -584,14 +587,14 @@ async fn stop_lost_boot(app: &Arc<App>, row: &Row) -> Result<LostBoot, BrokerErr
         // A runner set up anew may not be the one that booted the guest: the call says that no stop
         // was made, as a running sandbox's does.
         LeftGuest::Missing => {
-            audit_revoked(app, row);
+            audit_revoked(app, &app.cfg(), row);
             return Err(BrokerError::upstream(format!(
                 "{} is revoked, but its runner has no guest for it: one its last resume may have left running was not stopped",
                 row.name
             )));
         }
         LeftGuest::NotStopped => {
-            app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(app, row));
+            app.audit(&row.client, Some(&row.name), kind::PROFILE, None, revoke_failed(&app.cfg(), row));
             return Err(BrokerError::upstream(format!(
                 "{} is revoked, but a guest its last resume may have left running could not be stopped; the sweep tries again",
                 row.name
@@ -639,11 +642,11 @@ fn already_revoked(row: &Row) -> bool {
 
 /// The audit and the count of a revoke that had no guest to swap, from what the row (`row`, as
 /// it was before) held. `false`, and nothing written, for one already revoked.
-fn audit_revoked(app: &App, row: &Row) -> bool {
+fn audit_revoked(app: &App, cfg: &Config, row: &Row) -> bool {
     let changed = !already_revoked(row);
     if changed {
         let (prev_grants, prev_own) = (row.grant_names(), row.own_names());
-        let prev_net = network_before(app, row);
+        let prev_net = network_before(cfg, row);
         if prev_net.is_some() {
             app.audit(
                 &row.client,
@@ -679,9 +682,9 @@ fn revoked_to_deny_all(prev: Option<&(Vec<String>, Vec<String>)>) -> Value {
 
 /// What a revoke takes of the network: the whole of it, `default` and every named grant, as
 /// lists for its records; `None` when the row holds no grant that opens anything.
-fn network_before(app: &App, row: &Row) -> Option<(Vec<String>, Vec<String>)> {
+fn network_before(cfg: &Config, row: &Row) -> Option<(Vec<String>, Vec<String>)> {
     (crate::net_grants::default_open(row) || row.net_grants.is_some()).then(|| {
-        let whole = crate::net_grants::now(&app.cfg, row);
+        let whole = crate::net_grants::now(cfg, row);
         (whole.list, whole.names)
     })
 }
@@ -690,12 +693,12 @@ fn network_before(app: &App, row: &Row) -> Option<(Vec<String>, Vec<String>)> {
 /// it was before: what the guest may still hold, under `from*`, `grants` and `own`, and never a
 /// `to`, which would read as a change made. A row an earlier revoke closed says nothing of what
 /// the sandbox was on before that one, so its record says `already_revoked` in place of it.
-fn revoke_failed(app: &App, row: &Row) -> Value {
+fn revoke_failed(cfg: &Config, row: &Row) -> Value {
     let mut d = json!({"by": "control", "reason": REVOKE_FAILED, "session": row.session_id});
     if row.revoked {
         d["already_revoked"] = json!(true);
     } else {
-        let whole = crate::net_grants::now(&app.cfg, row);
+        let whole = crate::net_grants::now(cfg, row);
         let from = profiles::change_keys(&whole.list, &whole.names, &[], &[]);
         for (k, v) in from.into_iter().filter(|(k, _)| k.starts_with("from")) {
             d[k] = v;
@@ -757,7 +760,7 @@ async fn stop(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Broker
     let row = row_by_name(app, name, body).await?;
     let _held = app.lock(row.id).await;
     let row = app.row(row.id)?;
-    let holds = app.cfg.control.as_ref().is_none_or(|c| c.stop_holds);
+    let holds = app.cfg().control.as_ref().is_none_or(|c| c.stop_holds);
     match row.status.as_str() {
         "deleted" => return Err(is_deleted(&row)),
         "starting" => {
@@ -917,7 +920,7 @@ async fn release(app: &Arc<App>, name: &str, body: Body) -> Result<Response, Bro
     }
     let changed = row.held;
     if changed {
-        under_limits_again(app, &Row { held: false, ..row.clone() }, |db| db.set_held(row.id, false))?;
+        under_limits_again(app, &app.cfg(), &Row { held: false, ..row.clone() }, |db| db.set_held(row.id, false))?;
         app.audit(&row.client, Some(&row.name), kind::RELEASE, None, json!({"by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "release")]);
         info!(client = %row.client, sandbox = %row.name, "released (control)");
@@ -944,7 +947,7 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
     if changed {
         // A protected sandbox was skipped by the time limits, as a held one was: one that is
         // past its unused days now is given a full warning period first, not deleted unwarned.
-        under_limits_again(app, &Row { protected: false, ..row.clone() }, |db| db.set_protected(row.id, false))?;
+        under_limits_again(app, &app.cfg(), &Row { protected: false, ..row.clone() }, |db| db.set_protected(row.id, false))?;
         app.audit(&row.client, Some(&row.name), kind::PROTECT, None, json!({"protected": false, "was": true, "by": "control"}));
         app.metrics.inc("hostside_control_actions_total", &[("action", "unprotect")]);
         info!(client = %row.client, sandbox = %row.name, "unprotected (control)");
@@ -963,8 +966,9 @@ async fn unprotect(app: &Arc<App>, name: &str, body: Body) -> Result<Response, B
 /// workspace expires no sooner, and the `warning` goes out, as the sweep's would have a day before. The
 /// mark and the limits are one transaction (HS-286): where either is not written nothing is, the
 /// sandbox stays kept, and its client is not told of a time it would not have.
-pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, row: &Row, lift: impl FnOnce(&Db) -> Result<(), E>) -> Result<(), E> {
-    let warn = app.cfg.sweep.persistent_warn_secs;
+/// `cfg` is the caller's, read under the row's lock (or the sweep's pass's).
+pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, cfg: &Config, row: &Row, lift: impl FnOnce(&Db) -> Result<(), E>) -> Result<(), E> {
+    let warn = cfg.sweep.persistent_warn_secs;
     let now = crate::now();
     let floor = now.saturating_add(warn);
     let due = {
@@ -974,7 +978,7 @@ pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, row: &Row,
         // Judged on the row as it is here: a use takes no turn, so one may have come since the caller read it.
         let fresh = db.one("id = ?1", [row.id])?;
         let near = |r: &Row| {
-            let (unused, snap) = crate::sweep::limits(app, r);
+            let (unused, snap) = crate::sweep::limits(cfg, r);
             [unused, snap].into_iter().flatten().min().is_some_and(|end| end <= floor)
         };
         let grace = warn > 0 && fresh.is_some_and(|r| !r.held && r.persistent && matches!(r.status.as_str(), "running" | "stopped") && near(&r));
@@ -982,7 +986,7 @@ pub(crate) fn under_limits_again<E: From<rusqlite::Error>>(app: &App, row: &Row,
         let due = match grace {
             true => {
                 db.delete_warned_until(row.id, floor)?;
-                db.one("id = ?1", [row.id])?.and_then(|r| crate::sweep::delete_due(app, &r, now)).or(Some(floor))
+                db.one("id = ?1", [row.id])?.and_then(|r| crate::sweep::delete_due(cfg, &r, now)).or(Some(floor))
             }
             false => None,
         };

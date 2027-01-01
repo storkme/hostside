@@ -20,7 +20,9 @@ pub(super) async fn own_keys(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body)
     // Who may, first, in the create's exact sentence, before the body's shape is judged (`H-62`).
     let mut permission = Map::new();
     permission.insert("own".into(), json!({}));
-    rules::take_own(app.client(&ctx.client), &mut permission)?;
+    // Who may and the part's shape, by one version.
+    let cfg = app.cfg();
+    rules::take_own(cfg.client(&ctx.client), &mut permission)?;
     // The body is the sandbox's own part as its client sends it now (proposal 0016,
     // `R-112`): every table, the keys fresh. A body that leaves one out (HS-197's `keys`
     // alone among them) is refused, naming what it lacks.
@@ -37,7 +39,7 @@ pub(super) async fn own_keys(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body)
     // The create's rules for a part.
     let mut given = Map::new();
     given.insert("own".into(), Value::Object(body));
-    let part = rules::take_own(app.client(&ctx.client), &mut given)?.expect("own given");
+    let part = rules::take_own(cfg.client(&ctx.client), &mut given)?.expect("own given");
     let row = own_row(ctx, meta, name)?;
     let (_held, row) = locked(ctx, &row).await?;
     // A revoked sandbox takes no fresh keys of its client's: a revoke takes them back, and

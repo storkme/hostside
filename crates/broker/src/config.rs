@@ -1657,6 +1657,11 @@ impl Config {
             .unwrap_or(self.sweep.network_open_secs)
     }
 
+    /// A client's settings, by a name the config has.
+    pub fn client(&self, name: &str) -> &ClientCfg {
+        &self.clients[name]
+    }
+
     /// The budget `client`'s caps come from: the one it names, or (a client
     /// with none) one that sets no cap, so it shares none.
     pub fn budget(&self, client: &str) -> &Budget {

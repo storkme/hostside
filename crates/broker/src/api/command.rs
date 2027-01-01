@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit};
+use tokio::sync::OwnedMutexGuard;
 use tracing::error;
 
 /// `?wait=<s>` on a command: at most this many seconds.
@@ -65,11 +65,14 @@ async fn command_in(
     m: &serde_json::Map<String, Value>,
 ) -> Result<Option<Response>, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
+    // The plan and the CPU allowance by one version, read as the command arrives: what the turn
+    // below orders is the row's write, which judges nothing of the config.
+    let cfg = app.cfg();
+    let a = cfg.client(&ctx.client);
     let n = meta.bytes_in;
     let sid = session(row)?;
     let plan = rules::plan_command(a, &app.secrets, m)?;
-    app.check_cpu(&app.db(), &ctx.client)?;
+    crate::App::check_cpu(&cfg, &app.db(), &ctx.client)?;
     // As the exec below has it: a guest whose workspace is not known to be `rw` (none
     // recorded, as an older row) runs a plain exec, which keeps no log to detach from.
     if plan.detach && row.work.as_deref() != Some("rw") {
@@ -276,7 +279,7 @@ impl Start<'_> {
     }
 
     /// The answer to a command the agent could not spawn: its end, a null exit code.
-    fn not_spawned(&self, bytes_in: u64, slot: Option<OwnedSemaphorePermit>) -> Response {
+    fn not_spawned(&self, bytes_in: u64, slot: Option<crate::places::Place>) -> Response {
         let (ctx, cid) = (self.ctx, self.cid);
         ctx.app.end_command(cid, &CommandEnd::NotSpawned);
         let line = exit_line(None, None, Some(0));
@@ -387,7 +390,7 @@ fn one_line(
     ctx: &Ctx,
     row: &Row,
     bytes_in: u64,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: crate::places::Place,
     line: Value,
 ) -> Response {
     let fin = Arc::new(Finish::new(ctx, "cmd", row, bytes_in, slot));

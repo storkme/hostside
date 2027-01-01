@@ -397,7 +397,7 @@ async fn the_window_and_what_clears_the_names() {
     for (name, want) in [(&alone, 3600), (&beside, 900), (&only, 900)] {
         let profile: String = h.sql(&format!("SELECT profile FROM sandboxes WHERE name = '{name}'"));
         let allow = stored_allow(&h, name);
-        let limit = hostsided::profiles::now(&h.app.cfg, "chatbot-a", &profile, allow.as_deref()).limit;
+        let limit = hostsided::profiles::now(&h.app.cfg(), "chatbot-a", &profile, allow.as_deref()).limit;
         assert_eq!(limit, want, "{name}");
     }
     // Past the window: the sweep cuts to deny-all and clears the names.

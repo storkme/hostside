@@ -331,7 +331,7 @@ async fn a_refused_call_is_kept_by_its_code_alone() {
 #[tokio::test]
 async fn the_sweep_prunes_rows_past_their_retention() {
     let h = start_with(|c| c + "\n[audit]\nretention_days = 2\n").await;
-    assert_eq!(h.app.cfg.audit.retention_days, 2);
+    assert_eq!(h.app.cfg().audit.retention_days, 2);
     let name = h.create("assistant", json!({})).await;
     let now = hostsided::now_ms();
     let day = 86_400_000;

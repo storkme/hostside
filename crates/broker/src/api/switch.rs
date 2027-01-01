@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 /// `PUT …/profile`: the network of a running session.
 pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
+    // The body's shape, by the version in force as it arrives; what it is judged against is
+    // read again under the turn.
+    let early = app.cfg();
+    let a = early.client(&ctx.client);
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
     // Checks 1 and 2 on the body, before the turn (SPEC.md, *Profiles that compose*):
@@ -38,6 +41,11 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
     // Checked against the list as it stands once this call's turn comes.
     let (_held, row) = locked(ctx, &row).await?;
     session(&row)?;
+    // Under the turn (`App::cfg`): the network written is of the version in force here, and
+    // the body is read by it again, whole.
+    let cfg = app.cfg();
+    let a = cfg.client(&ctx.client);
+    let new_names = profiles::parse_allow(a, &m, "")?;
     let (list, new) = profiles::judge(a, &named, &new_names)?;
     // An upload under way on this sandbox (SEC-NET-07): the upload read the row's
     // profile under this lock and is writing to the guest outside it, so the network
@@ -50,7 +58,7 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
         ));
     }
     // Judged against the whole network, every grant's (proposal 0019): it is all replaced.
-    let cur = crate::net_grants::now(&app.cfg, &row);
+    let cur = crate::net_grants::now(&cfg, &row);
     let widened = profiles::judge_switch(a, &cur, &list, &new_names, &new, row.revoked)?;
     // The clock runs from when the network last left deny-all. The limit it is
     // held against is the sweep's to read from the new list (the smallest of its
@@ -59,7 +67,7 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
     // given under is not the one in force. Deny-all clears it. Every named grant goes.
     let since = (new != Profile::DenyAll).then(|| row.net_since.unwrap_or_else(crate::now));
     let (profile_text, names_text) = (profiles::encode(&list), profiles::encode_names(&new_names));
-    super::swap_network(app, &row, &new, super::Change::Asked, "a profile change", Some(&mut meta.timings), |db| {
+    super::swap_network(app, &cfg, &row, &new, super::Change::Asked, "a profile change", Some(&mut meta.timings), |db| {
         db.network_changed(row.id, &profile_text, names_text.as_deref(), since)
     })
     .await?;
@@ -71,13 +79,15 @@ pub(super) async fn profile(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) ->
         details.insert("widened".into(), json!(true));
     }
     audit(ctx, meta, kind::PROFILE, None, Value::Object(details));
-    reply(app, row.id).await
+    reply(app, &cfg, row.id).await
 }
 
 /// `PUT …/grants`, of a running session.
 pub(super) async fn grants(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
+    // As a profile's: the body's shape first, its judging under the turn.
+    let early = app.cfg();
+    let a = early.client(&ctx.client);
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
     if m.is_empty() || m.keys().any(|k| !matches!(k.as_str(), "grants" | "grant_set" | "narrow" | "limits" | "for_ms" | "until")) {
@@ -96,6 +106,8 @@ pub(super) async fn grants(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
     }
     let (_held, row) = locked(ctx, &row).await?;
     session(&row)?;
+    let cfg = app.cfg();
+    let a = cfg.client(&ctx.client);
     let at = now_ms();
     let until = grant_end_times(&m, at)?;
     let own = row.own_names();
@@ -117,7 +129,7 @@ pub(super) async fn grants(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
     let (next, widened) = rules::judge_grant_switch(a, &cur, &req, req_set.as_deref(), row.revoked, widens)?;
     session_takes_grants(&row, &next, &req_own)?;
     let change = GrantChange { next, own_granted: req_own, scopes, limits, until, widened, timed_out: false };
-    change_grants(app, &row, change, Some(&mut meta.timings)).await?;
+    change_grants(app, &cfg, &row, change, Some(&mut meta.timings)).await?;
     meta.audited = true;
-    reply(app, row.id).await
+    reply(app, &cfg, row.id).await
 }

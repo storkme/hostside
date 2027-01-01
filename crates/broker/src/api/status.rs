@@ -1,7 +1,7 @@
 //! `GET /v1/status`.
 
 use super::{live_map, object, Ctx};
-use crate::config::Profile;
+use crate::config::{Config, Profile};
 use crate::db::{Row, VISIBLE};
 use crate::error::BrokerError;
 use crate::{day, month, now, rfc3339, App};
@@ -13,8 +13,10 @@ use serde_json::{json, Map, Value};
 /// `/v1/status`, with the spec's stable keys. Caps that don't apply are null.
 pub(super) async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
     let (app, client) = (&ctx.app, &*ctx.client);
-    let a = app.client(client);
-    let held = Held::read(app, client)?;
+    // The whole answer by one version, read as the call begins.
+    let cfg = app.cfg();
+    let a = cfg.client(client);
+    let held = Held::read(app, &cfg, client)?;
     let live = live_map(app.as_ref(), &held.rows).await;
     let profiles = a.profile_names();
     // `None` for a trusted client that wrote no `widen`: no rule judges it, so none is shown.
@@ -31,9 +33,9 @@ pub(super) async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         "commit": crate::build_stamp::commit(),
         // What its sandboxes run on (HS-257), as the sweep last read the runner's health: the
         // architecture, the image's hash and what it was built without, null without a reading.
-        "arch": app.runner_arch(app.cfg.runner(client)),
-        "base": app.runner_image(app.cfg.runner(client)),
-        "base_without": app.runner_without(app.cfg.runner(client)),
+        "arch": app.runner_arch(cfg.runner(client)),
+        "base": app.runner_image(cfg.runner(client)),
+        "base_without": app.runner_without(cfg.runner(client)),
         "client": client,
         // The stable key keeps its name; a client with no budget has none.
         // `budget` is the config's word (2026-12-06), beside it, the same value.
@@ -42,7 +44,7 @@ pub(super) async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
         "profile_rule": rule,
         "profiles": profiles,
         "allow_all_profiles": allow_all,
-        "profile_networks": profile_networks(app, client),
+        "profile_networks": profile_networks(&cfg, client),
         // Names only: a grant's scope and limits are the gateway's to show.
         // BTreeMap keys are sorted; a set's list is sorted and deduplicated.
         "grants": a.grants.keys().collect::<Vec<_>>(),
@@ -63,14 +65,14 @@ pub(super) async fn status(ctx: &Ctx) -> Result<Response, BrokerError> {
             "protected": held.protected,
             "environments": held.environments,
         },
-        "caps": caps(app, client),
+        "caps": caps(&cfg, client),
         "waiting": waiting_calls(app, client),
         // The operator's drain, for every client: null when off (SPEC.md, *Draining a host*).
         "draining": crate::drain::status_value(app),
-        "sandboxes": held.rows.iter().map(|r| object(&ctx.app.cfg, r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
+        "sandboxes": held.rows.iter().map(|r| object(&cfg, r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty())).collect::<Vec<_>>(),
     });
     if a.trusted {
-        as_trusted(app, client, &mut answer);
+        as_trusted(app, &cfg, client, &mut answer);
     }
     Ok(Json(answer).into_response())
 }
@@ -91,9 +93,9 @@ struct Held {
 }
 
 impl Held {
-    fn read(app: &App, client: &str) -> Result<Held, BrokerError> {
-        let members = app.cfg.budget_clients(client);
-        let all: Vec<&str> = app.cfg.clients.keys().map(String::as_str).collect();
+    fn read(app: &App, cfg: &Config, client: &str) -> Result<Held, BrokerError> {
+        let members = cfg.budget_clients(client);
+        let all: Vec<&str> = cfg.clients.keys().map(String::as_str).collect();
         let t = now();
         let (m, d) = (month(t), day(t));
         let db = app.db();
@@ -136,8 +138,8 @@ impl Held {
 /// keep the network open (the profile's own, else `[sweep] network_open_secs`), only where a limit is
 /// enforced: not for a profile whose mode is `deny-all` (no network to close), and not at all when
 /// the sweep does not run (`[sweep] interval_secs = 0`), which is what cuts a network.
-fn profile_networks(app: &App, client: &str) -> Map<String, Value> {
-    let a = app.client(client);
+fn profile_networks(cfg: &Config, client: &str) -> Map<String, Value> {
+    let a = cfg.client(client);
     a.profile_names()
         .iter()
         .filter_map(|name| {
@@ -153,8 +155,8 @@ fn profile_networks(app: &App, client: &str) -> Map<String, Value> {
                     entry.insert("allow".into(), json!(hosts));
                 }
             }
-            if app.cfg.sweep.interval_secs > 0 && !entry.get("mode").is_some_and(|m| m == "deny-all") {
-                entry.insert("open_secs".into(), json!(app.cfg.open_limit(client, name)));
+            if cfg.sweep.interval_secs > 0 && !entry.get("mode").is_some_and(|m| m == "deny-all") {
+                entry.insert("open_secs".into(), json!(cfg.open_limit(client, name)));
             }
             Some((name.clone(), Value::Object(entry)))
         })
@@ -162,8 +164,8 @@ fn profile_networks(app: &App, client: &str) -> Map<String, Value> {
 }
 
 /// The client's caps, as the config has them.
-fn caps(app: &App, client: &str) -> Value {
-    let (a, b) = (app.client(client), app.cfg.budget(client));
+fn caps(cfg: &Config, client: &str) -> Value {
+    let (a, b) = (cfg.client(client), cfg.budget(client));
     json!({
         "cpu_ms_month": b.cpu_ms_month,
         "cpu_ms_day": b.cpu_ms_day,
@@ -174,8 +176,8 @@ fn caps(app: &App, client: &str) -> Value {
         // For a trusted client, a limit it left out is taken out again (`as_trusted`).
         "timeout_max_ms": a.timeout_max_ms,
         "extend_max_ms": a.extend_max_ms,
-        "upload_max_bytes": app.cfg.limits.upload_max_bytes,
-        "stream_byte_cap": app.cfg.limits.stream_byte_cap,
+        "upload_max_bytes": cfg.limits.upload_max_bytes,
+        "stream_byte_cap": cfg.limits.stream_byte_cap,
         "persistent_allowed": a.persistent_allowed,
         "max_persistent": a.persistent_allowed.then_some(a.max_persistent),
         "protected_max": a.persistent_allowed.then_some(a.protected_max),
@@ -184,7 +186,7 @@ fn caps(app: &App, client: &str) -> Value {
         "disk_mb_max": a.disk_mib_max,
         "mem_mib_max": a.mem_mib_max,
         "disk_mib_max": a.disk_mib_max,
-        "workspaces_max": app.cfg.workspaces_max(client),
+        "workspaces_max": cfg.workspaces_max(client),
         "environments_max": a.persistent_allowed.then(|| a.environments_max()),
     })
 }
@@ -193,22 +195,22 @@ fn caps(app: &App, client: &str) -> Value {
 /// is written, and each cap the client has no limit of its own for left out (a `null`
 /// keeps its meaning: a cap that does not apply). A client without the key gets none of
 /// this: its answer is as it was.
-fn as_trusted(app: &App, client: &str, answer: &mut Value) {
-    let a = app.client(client);
+fn as_trusted(app: &App, cfg: &Config, client: &str, answer: &mut Value) {
+    let a = cfg.client(client);
     let Value::Object(o) = answer else { unreachable!("json! of an object") };
     o.insert("trusted".into(), json!(true));
     // Whether it may name host names of its own (SPEC.md, *A client's own hosts*).
     o.insert("own_hosts".into(), json!(a.may_name_own()));
     // How busy the host is, everything on it counted: other clients' work and the operator's
     // own show in it, so a client without the key is not told.
-    o.insert("host_cpu_wait_percent".into(), json!(app.host_cpu_wait(app.cfg.runner(client))));
+    o.insert("host_cpu_wait_percent".into(), json!(app.host_cpu_wait(cfg.runner(client))));
     if a.widen_rule().is_none() {
         o.remove("profile_rule");
     }
     if let Some(Value::Object(caps)) = o.get_mut("caps") {
         let keeps = a.persistent_allowed;
         let left_out: [(&[&str], bool); 9] = [
-            (&["vcpus_per_sandbox"], app.cfg.vcpus_max(client).is_none()),
+            (&["vcpus_per_sandbox"], cfg.vcpus_max(client).is_none()),
             (&["mem_mib_max", "mem_mb_max"], a.mem_mib_max().is_none()),
             (&["disk_mib_max", "disk_mb_max"], a.disk_mib_max().is_none()),
             (&["timeout_max_ms"], a.timeout_max_ms().is_none()),
@@ -216,7 +218,7 @@ fn as_trusted(app: &App, client: &str, answer: &mut Value) {
             (&["max_persistent"], keeps && a.max_persistent().is_none()),
             (&["protected_max"], keeps && a.protected_max().is_none()),
             (&["environments_max"], keeps && a.environments_max().is_none()),
-            (&["workspaces_max"], app.cfg.workspaces_cap(client).is_none()),
+            (&["workspaces_max"], cfg.workspaces_cap(client).is_none()),
         ];
         for (keys, out) in left_out {
             if out {

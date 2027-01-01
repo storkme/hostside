@@ -6,7 +6,7 @@ use super::{
     Ctx, GrantCall, Meta, RoomWait,
 };
 use crate::audit::kind;
-use crate::config::{ClientCfg, Profile};
+use crate::config::{ClientCfg, Config, Profile};
 use crate::db::{Resumed, Row};
 use crate::error::BrokerError;
 use crate::runner::{self, RunnerError};
@@ -28,7 +28,7 @@ pub(super) async fn resume(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -
     m.remove("wait_ms");
     // The client's own capabilities (proposal 0013): taken out of the body here and judged
     // once for the whole call, as a create's is; held in memory alone, per attempt (H-56).
-    let own_part = rules::take_own(ctx.app.client(&ctx.client), &mut m)?;
+    let own_part = rules::take_own(ctx.app.cfg().client(&ctx.client), &mut m)?;
     let row = own_row(ctx, meta, name)?;
     resume_wait(ctx, meta, row, m, wait_ms, own_part.as_ref()).await
 }
@@ -42,18 +42,20 @@ async fn resume_wait(
     own_part: Option<&runner::OwnBody>,
 ) -> Result<Response, BrokerError> {
     // A sandbox stays on the runner that has its disk, and keeps its name.
-    let runner = row.runner.clone().unwrap_or_else(|| ctx.app.cfg.runner(&ctx.client).to_string());
+    let runner = row.runner.clone().unwrap_or_else(|| ctx.app.runner(&ctx.client).name.clone());
     let kind = crate::waiting::Kind::Resume(row.name.clone());
     // Kept from one attempt to the next: the audit row names the size, whichever attempt grew it.
     let mut grew_disk = None;
     let mut room = RoomWait::new(ctx, wait_ms, kind, &runner);
-    let call = Call { ctx, a: ctx.app.client(&ctx.client), arrival: room.arrival, waiting: wait_ms.is_some(), own_part };
     loop {
         room.attempt_begins(meta);
-        let result = {
+        let (result, call) = {
             let (_held, fresh) = locked(ctx, &row).await?;
             row = fresh;
-            resume_attempt(&call, meta, row.clone(), m.clone(), &mut grew_disk).await
+            // Read under the sandbox's turn, after the queue's wait: the network rules and grants
+            // the attempt writes are of the version in force there.
+            let call = Call { ctx, cfg: ctx.app.cfg(), arrival: room.arrival, waiting: wait_ms.is_some(), own_part, swapped: Default::default() };
+            (resume_attempt(&call, meta, row.clone(), m.clone(), &mut grew_disk).await, call)
         };
         // The sandbox's turn is given up: other calls on it go ahead while this one waits.
         let Err(e) = result else {
@@ -65,7 +67,10 @@ async fn resume_wait(
             m.remove("disk_mib");
             m.remove("disk_mb");
         }
-        room.wait(meta, e).await?;
+        if call.was_swapped() {
+            continue;
+        }
+        room.wait(&call.cfg, meta, e).await?;
     }
 }
 
@@ -77,8 +82,8 @@ fn nothing_to_resume() -> BrokerError {
 /// `Db::resuming` ([`Resuming`]) is held from the count to the row that says `running`, or, when it
 /// fails, to its end.
 async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<String, Value>, grew_disk: &mut Option<i64>) -> Result<Response, BrokerError> {
-    let Call { ctx, a, own_part, .. } = *call;
-    let app = &ctx.app;
+    let Call { ctx, own_part, .. } = *call;
+    let (app, a) = (&ctx.app, call.a());
     may_resume(&row)?;
     let row = with_its_end(app, row).await?;
     let vm_id = row.vm_id.clone().ok_or_else(|| BrokerError::no_guest(&row))?;
@@ -88,7 +93,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     let row = app.row(row.id)?;
 
     let Asked { session, grants: requested_until, task } = judge_body(call, &row, &m)?;
-    let row = without_overdue_grants(app, row, &m).await?;
+    let row = without_overdue_grants(app, &call.cfg, row, &m).await?;
     let running = row.status == "running";
     let until = if names_grants(&m) { requested_until.clone() } else { row.grant_until()? };
     // Both names of the size: one field, so one of them. The size is judged after the grants.
@@ -96,6 +101,10 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     let grants = Grants::judge(a, &row, &m, own_part, until)?;
     let grow_to = disk.map(|v| judge_growth(a, &row, &m, v)).transpose()?;
 
+    #[cfg(feature = "test-hooks")]
+    if !running {
+        app.before_admission().await;
+    }
     let mut slot = if running { None } else { Some(take_place(call, meta, &row, &runner.name)?) };
     if let Some(mb) = grow_to {
         let grown = meta.timings.timed("runner", runner.disk(&vm_id, mb)).await;
@@ -106,8 +115,8 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
         app.db().disk_grown(row.id, mb)?;
         *grew_disk = Some(mb);
     }
-    let network = Network::now(app, &row);
-    let next = if running { Session::of(&row) } else { Session::asked(app, a, &row, own_part)? };
+    let network = Network::now(&call.cfg, &row);
+    let next = if running { Session::of(&row) } else { Session::asked(app, &call.cfg, &row, own_part)? };
     let guest = if running {
         match set_again(call, meta, &row, runner, &vm_id, &network, &grants).await? {
             Some(g) => g,
@@ -157,7 +166,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     drop(slot);
     if row.tainted && !running {
         if let Some(how) = opened(a, &network.whole, &grants.active, "resumed off deny-all", "resumed with egress grants") {
-            let shown = crate::net_grants::now(&app.cfg, &row);
+            let shown = crate::net_grants::now(&call.cfg, &row);
             app.tainted_open(&row.client, &row.name, &shown.list, &shown.names, how);
         }
     }
@@ -167,7 +176,7 @@ async fn resume_attempt(call: &Call<'_>, meta: &mut Meta, row: Row, m: Map<Strin
     if !requested_until.is_empty() { details["until"] = json!(requested_until); }
     if let Some(task) = &task { details["task"] = json!(task); }
     audit(ctx, meta, kind::RESUME, None, details);
-    reply(app, row.id).await
+    reply(app, &call.cfg, row.id).await
 }
 
 /// Whether the row's state lets its client resume it at all.
@@ -258,7 +267,7 @@ fn judge_body(call: &Call, row: &Row, m: &Map<String, Value>) -> Result<Asked, B
     // client has no cap (the runner's `too_long` judges the rest at the boot). It becomes the
     // stored number once the boot has succeeded. A running guest boots nothing, so it has no
     // session to give a length to: refused, as its `disk_mib` is.
-    let session = rules::opt_length(call.a, m)?;
+    let session = rules::opt_length(call.a(), m)?;
     if session.is_some() && row.status == "running" {
         return Err(BrokerError::new(
             StatusCode::CONFLICT,
@@ -268,7 +277,7 @@ fn judge_body(call: &Call, row: &Row, m: &Map<String, Value>) -> Result<Asked, B
     }
     // A stored "none" is judged again against the config in force: a client that may no longer
     // ask for no end is refused, never given some other length.
-    if session.is_none() && row.status != "running" && row.length() == Some(rules::Length::NoEnd) && !call.a.no_end() {
+    if session.is_none() && row.status != "running" && row.length() == Some(rules::Length::NoEnd) && !call.a().no_end() {
         return Err(BrokerError::bad(format!(
             "{}'s stored session length is \"none\" (no end), which needs timeout_max_ms = \"none\" for this client, and it no longer has it; resume it with a timeout_ms",
             row.name
@@ -286,11 +295,11 @@ fn names_grants(m: &Map<String, Value>) -> bool {
 /// already expired grant into the resumed session. A running resume that names its grants
 /// states the capabilities alone, so a named network grant that is over ends here too.
 /// The caller owns the turn.
-async fn without_overdue_grants(app: &App, row: Row, m: &Map<String, Value>) -> Result<Row, BrokerError> {
+async fn without_overdue_grants(app: &App, cfg: &Config, row: Row, m: &Map<String, Value>) -> Result<Row, BrokerError> {
     let was_running = row.status == "running";
     let ended = match was_running && names_grants(m) {
-        true => super::net::expire_net_grants(app, &row).await?,
-        false => expire_grants(app, &row).await?,
+        true => super::net::expire_net_grants(app, cfg, &row).await?,
+        false => expire_grants(app, cfg, &row).await?,
     };
     if !ended {
         return Ok(row);
@@ -444,7 +453,12 @@ fn take_place<'a>(call: &Call<'a>, meta: &Meta, row: &Row, runner: &str) -> Resu
     // Checked and claimed under one guard: between the two, another resume (or a
     // create) of the same cap group would pass the same check.
     let mut db = app.db();
-    app.check_resume_caps(&db, &row.client, row.runner.as_deref().unwrap_or(runner), arrival)?;
+    // Under the guard that orders the claim: the version judged by is the one in force, or the
+    // attempt begins again on the new one, nothing claimed.
+    if !call.still_in_force() {
+        return Err(BrokerError::internal());
+    }
+    app.check_resume_caps(&call.cfg, &db, &row.client, row.runner.as_deref().unwrap_or(runner), arrival)?;
     #[cfg(feature = "test-hooks")]
     app.resume_pause();
     #[cfg(feature = "test-hooks")]
@@ -481,12 +495,12 @@ impl Network {
     /// A stored list that would now fail the list's rules (a profile since
     /// removed from config, one that now stands alone, a union past 100) is deny-all, the whole
     /// list (SPEC.md, *A stored list, under the config as it is now*).
-    fn now(app: &App, row: &Row) -> Network {
+    fn now(cfg: &Config, row: &Row) -> Network {
         let now = now();
-        let (list, hosts, profile) = profiles::now(&app.cfg, &row.client, &row.profile, row.allow.as_deref()).booted();
+        let (list, hosts, profile) = profiles::now(cfg, &row.client, &row.profile, row.allow.as_deref()).booted();
         // `default` as it boots, beside the named grants that have not ended: one that has is
         // never booted, whether the timer has been at the row or not.
-        let whole = crate::net_grants::now(&app.cfg, row).union;
+        let whole = crate::net_grants::now(cfg, row).union;
         let (names, any_name) = whole.runner_names();
         Network { now, list, hosts, profile, whole, names, any_name }
     }
@@ -508,7 +522,8 @@ impl Session {
     }
 
     /// A new session, written on the row before the runner is asked for it.
-    fn asked(app: &App, a: &ClientCfg, row: &Row, own_part: Option<&runner::OwnBody>) -> Result<Session, BrokerError> {
+    fn asked(app: &App, cfg: &Config, row: &Row, own_part: Option<&runner::OwnBody>) -> Result<Session, BrokerError> {
+        let a = cfg.client(&row.client);
         // Capabilities are on when the client has grants, or when the call carries the client's
         // own: the runner takes `own` only with `cap_enabled`.
         let cap_enabled = a.has_caps() || own_part.is_some();
@@ -518,7 +533,7 @@ impl Session {
         // HS-111: the operator's ask is the row's own to remember before the boot, whether or not
         // this runner can be sent the field (a runner from before is not, and the session is then
         // off and lost at its end, never a complete empty record).
-        let audit_asked = app.asks_connections(&row.client);
+        let audit_asked = App::asks_connections(cfg, &row.client);
         // F-17 & F-6: record the pending session id and boot-time cap_enabled before
         // runner.start, so a timed-out boot that leaves a running guest is stopped under
         // the new sid matching the capability service's audit principal. HS-111: the ask is
@@ -553,7 +568,7 @@ async fn set_again(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner:
     // As a grants change: a refusal of a grant of this resume applied nothing, so the
     // guest keeps running and its grants, and the row (no write has been made for an
     // already-running resume) is as it was.
-    let grants = runner_grants(call.a, &to.active, &to.scopes, &to.limits);
+    let grants = runner_grants(call.a(), &to.active, &to.scopes, &to.limits);
     let change = GrantCall { what: "a resume", refused: "the gateway refused a grant of a resume", record_ended: true };
     swap_grants(app, row, &to.active, &grants, &to.own_active, false, change, Some(&mut meta.timings)).await
 }
@@ -561,7 +576,8 @@ async fn set_again(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner:
 /// The runner boots the stopped guest: `next`, for as long as `length` or the row says.
 #[allow(clippy::too_many_arguments)]
 async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Runner, vm_id: &str, network: &Network, grants: &Grants, next: &Session, length: Option<rules::Length>) -> Result<runner::Guest, RunnerError> {
-    let Call { ctx, a, own_part, .. } = *call;
+    let Call { ctx, own_part, .. } = *call;
+    let a = call.a();
     // A new lifetime: now plus the row's timeout, capped at timeout_max_ms from now (a trusted
     // client with none: not capped; the runner's `too_long` judges it).
     let cap = a.timeout_max_ms().unwrap_or(rules::TIME_CEILING_MS);
@@ -588,8 +604,8 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
         audit_connections: next.audit_asked && ctx.app.runner_audit(&runner.name),
         own_part,
         // The sandbox's client's setting now, whatever it was at the create.
-        share_base_image: ctx.app.asks_shared_image(&row.client),
-        guest_cache_keep_mib: ctx.app.cache_keep_of(&row.client),
+        share_base_image: App::asks_shared_image(&call.cfg, &row.client),
+        guest_cache_keep_mib: App::cache_keep_of(&call.cfg, &row.client),
     }
     .opts(a);
     // As a create: refused rather than booted without it, the runner not asked.
@@ -746,9 +762,12 @@ impl Drop for Resuming<'_> {
         if let (Some(client), false) = (client, self.written) {
             if self.frees_capacity {
                 self.app.room_freed_by(&client, self.runner.as_deref(), Some(self.arrival));
-            } else if self.app.cfg.clients.contains_key(&client) {
-                let budget = self.app.cfg.budget_name(&client);
-                self.app.waiting.wake_head(&crate::waiting::WaitFor::Running(budget.to_string()), Some(self.arrival));
+            } else {
+                let cfg = self.app.cfg();
+                if cfg.clients.contains_key(&client) {
+                    let budget = cfg.budget_name(&client);
+                    self.app.waiting.wake_head(&crate::waiting::WaitFor::Running(budget.to_string()), Some(self.arrival));
+                }
             }
         }
     }

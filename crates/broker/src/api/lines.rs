@@ -346,7 +346,7 @@ pub(super) fn lines(
     cid: &str,
     agent: Agent,
     bytes_in: u64,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: crate::places::Place,
     kind: Kind,
     snapshot: Option<u64>,
 ) -> Response {
@@ -374,7 +374,8 @@ pub(super) fn lines(
         done: false,
         pending_cap: false,
         stream_capped: false,
-        cap: ctx.app.cfg.limits.stream_byte_cap,
+        // The stream's cap, for the whole of it: judged as it begins.
+        cap: ctx.app.cfg().limits.stream_byte_cap,
         started: Instant::now(),
         fin,
         end_read_deadline: None,

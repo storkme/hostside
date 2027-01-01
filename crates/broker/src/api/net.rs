@@ -3,7 +3,7 @@
 
 use super::{locked, read_json, reply, Ctx, Meta, Timings};
 use crate::audit::kind;
-use crate::config::Profile;
+use crate::config::{Config, Profile};
 use crate::db::{Db, Row};
 use crate::error::BrokerError;
 use crate::net_grants::{self, Grant, Grants, DEFAULT};
@@ -46,8 +46,11 @@ pub(crate) enum Change {
 /// running: `broker_not_running`, nothing stopped. A row that is not written is a stop too: the
 /// next swap is made from the row, and would open again what this one closed. The one exception is
 /// the sweep's cut of a sandbox with no named grant, which only its own next pass swaps again.
+/// `cfg` is the caller's, read under the turn, by which `to` was decided.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn swap_network(
     app: &App,
+    cfg: &Config,
     row: &Row,
     to: &Profile,
     change: Change,
@@ -56,7 +59,7 @@ pub(crate) async fn swap_network(
     write: impl FnOnce(&Db) -> rusqlite::Result<()>,
 ) -> Result<(), Failed> {
     let by_hand = |why: &str| {
-        let says = net_grants::now(&app.cfg, row);
+        let says = net_grants::now(cfg, row);
         error!(client = %row.client, sandbox = %row.name, row_network = %profiles::network_text(&says.list, &says.names), what,
                "{why} and the guest could not be stopped: its proxy may allow other hosts than its row says; stop or revoke it by hand");
     };
@@ -122,12 +125,12 @@ pub(crate) async fn swap_network(
 /// made even when the network looks the same: the proxy keeps the names it was given under an
 /// earlier config, which this one may no longer count (a client whose trust was taken off), and
 /// the same names again close nothing. The network before and after.
-async fn set_grants(app: &App, row: &Row, grants: &Grants, change: Change, what: &str, timings: Option<&mut Timings>) -> Result<(Now, Now), Failed> {
+async fn set_grants(app: &App, cfg: &Config, row: &Row, grants: &Grants, change: Change, what: &str, timings: Option<&mut Timings>) -> Result<(Now, Now), Failed> {
     let all = net_grants::decode(row.net_grants.as_deref());
-    let before = net_grants::with(&app.cfg, row, &row.profile, row.allow.as_deref(), &all, i64::MIN);
-    let after = net_grants::with(&app.cfg, row, &row.profile, row.allow.as_deref(), grants, now_ms());
+    let before = net_grants::with(cfg, row, &row.profile, row.allow.as_deref(), &all, i64::MIN);
+    let after = net_grants::with(cfg, row, &row.profile, row.allow.as_deref(), grants, now_ms());
     let text = net_grants::encode(grants);
-    swap_network(app, row, &after.union, change, what, timings, |db| db.set_net_grants(row.id, text.as_deref())).await?;
+    swap_network(app, cfg, row, &after.union, change, what, timings, |db| db.set_net_grants(row.id, text.as_deref())).await?;
     Ok((before, after))
 }
 
@@ -163,22 +166,26 @@ fn tainted(app: &App, row: &Row, before: &Now, after: &Now, how: &str) {
 /// `PUT …/network/grants/{name}`: gives the grant, or replaces the one of that name.
 pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, name: &str, body: Body) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
+    // The body's shape and the client's right to it, before the turn; judged again under it.
+    let early = app.cfg();
+    let a = early.client(&ctx.client);
     net_grants::check_name(name)?;
     net_grants::may_use(a, row.revoked)?;
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
-    let warn_ms = app.cfg.sweep.network_warn_secs * 1000;
-    net_grants::parse(a, &m, "", now_ms(), warn_ms)?;
+    net_grants::parse(a, &m, "", now_ms(), early.sweep.network_warn_secs * 1000)?;
     let (_held, row) = locked(ctx, &row).await?;
+    // Under the turn (`App::cfg`): the grant written is of the version in force here.
+    let cfg = app.cfg();
+    let a = cfg.client(&ctx.client);
     changeable(app, &row).await?;
     net_grants::may_use(a, row.revoked)?;
-    let g = net_grants::parse(a, &m, "", now_ms(), warn_ms)?;
+    let g = net_grants::parse(a, &m, "", now_ms(), cfg.sweep.network_warn_secs * 1000)?;
     let mut grants = net_grants::decode(row.net_grants.as_deref());
     let replaced = grants.insert(name.to_string(), g.clone()).is_some();
-    let base = profiles::now(&app.cfg, &row.client, &row.profile, row.allow.as_deref()).union;
+    let base = profiles::now(&cfg, &row.client, &row.profile, row.allow.as_deref()).union;
     net_grants::within_limits(a, &grants, &base)?;
-    let (before, after) = set_grants(app, &row, &grants, Change::Asked, "a network grant", Some(&mut meta.timings)).await?;
+    let (before, after) = set_grants(app, &cfg, &row, &grants, Change::Asked, "a network grant", Some(&mut meta.timings)).await?;
     if g.until.is_some() {
         app.grant_due.notify_one();
     }
@@ -188,18 +195,21 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, row: Row, name: &str, body: 
         d["replaced"] = json!(true);
     }
     super::audit(ctx, meta, kind::NETWORK_GRANT, None, d);
-    reply(app, row.id).await
+    reply(app, &cfg, row.id).await
 }
 
 /// `DELETE …/network/grants/{name}`: withdraws it. `default` is closed as the sweep closes it.
 pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, row: Row, name: &str) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
+    let early = app.cfg();
+    let a = early.client(&ctx.client);
     if name != DEFAULT {
         net_grants::check_name(name)?;
     }
     net_grants::may_use(a, row.revoked)?;
     let (_held, row) = locked(ctx, &row).await?;
+    let cfg = app.cfg();
+    let a = cfg.client(&ctx.client);
     changeable(app, &row).await?;
     net_grants::may_use(a, row.revoked)?;
     let mut grants = net_grants::decode(row.net_grants.as_deref());
@@ -207,8 +217,8 @@ pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, row: Row, name: &str) -> 
         if !net_grants::default_open(&row) {
             return Err(BrokerError::not_found("network grant"));
         }
-        let after = net_grants::with(&app.cfg, &row, "deny-all", None, &grants, now_ms());
-        swap_network(app, &row, &after.union, Change::Asked, "a network grant", Some(&mut meta.timings), |db| db.network_closed(row.id)).await?;
+        let after = net_grants::with(&cfg, &row, "deny-all", None, &grants, now_ms());
+        swap_network(app, &cfg, &row, &after.union, Change::Asked, "a network grant", Some(&mut meta.timings), |db| db.network_closed(row.id)).await?;
         Grant {
             profiles: profiles::decode(&row.profile),
             allow: profiles::decode_names(row.allow.as_deref()),
@@ -219,7 +229,7 @@ pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, row: Row, name: &str) -> 
         let Some(g) = grants.remove(name) else {
             return Err(BrokerError::not_found("network grant"));
         };
-        set_grants(app, &row, &grants, Change::Asked, "a network grant", Some(&mut meta.timings)).await?;
+        set_grants(app, &cfg, &row, &grants, Change::Asked, "a network grant", Some(&mut meta.timings)).await?;
         g
     };
     let mut d = audit_row(name, "withdrawn", &gone);
@@ -229,7 +239,7 @@ pub(super) async fn delete(ctx: &Ctx, meta: &mut Meta, row: Row, name: &str) -> 
         }
     }
     super::audit(ctx, meta, kind::NETWORK_GRANT, None, d);
-    reply(app, row.id).await
+    reply(app, &cfg, row.id).await
 }
 
 /// After a change that had to happen failed: whether the guest is down, stopped for it or ended by
@@ -239,13 +249,13 @@ async fn is_down(app: &App, row: &Row, f: &Failed) -> bool {
 }
 
 /// A running guest's proxy is sent the network its row says under this config. The caller holds
-/// the turn and has read the row again.
-pub(crate) async fn send_network(app: &App, row: &Row) -> Result<(), BrokerError> {
+/// the turn, has read the row again, and read `cfg` under the turn.
+pub(crate) async fn send_network(app: &App, cfg: &Config, row: &Row) -> Result<(), BrokerError> {
     if row.status != "running" || row.net_grants.is_none() {
         return Ok(());
     }
-    let to = net_grants::now(&app.cfg, row).union;
-    match swap_network(app, row, &to, Change::End, "the broker's start", None, |_| Ok(())).await {
+    let to = net_grants::now(cfg, row).union;
+    match swap_network(app, cfg, row, &to, Change::End, "the broker's start", None, |_| Ok(())).await {
         Err(f) if !is_down(app, row, &f).await => Err(f.error),
         _ => Ok(()),
     }
@@ -253,15 +263,16 @@ pub(crate) async fn send_network(app: &App, row: &Row) -> Result<(), BrokerError
 
 /// The named grants that are over, by their time or by the config, removed (the grant timer's, and a resume's before it
 /// boots): an audit row each, and a notice naming the hosts that really closed, when any did.
-/// The caller holds the turn and has read the row again. `Ok(true)`: one or more ended.
-pub(crate) async fn expire_net_grants(app: &App, row: &Row) -> Result<bool, BrokerError> {
+/// The caller holds the turn, has read the row again, and read `cfg` under the turn. `Ok(true)`:
+/// one or more ended.
+pub(crate) async fn expire_net_grants(app: &App, cfg: &Config, row: &Row) -> Result<bool, BrokerError> {
     let at = now_ms();
-    let (ended, left) = net_grants::over(&app.cfg, row, at);
+    let (ended, left) = net_grants::over(cfg, row, at);
     if ended.is_empty() {
         return Ok(false);
     }
     settled(app, row).await?;
-    let changed = set_grants(app, row, &left, Change::End, "a network grant's end", None).await;
+    let changed = set_grants(app, cfg, row, &left, Change::End, "a network grant's end", None).await;
     let (before, after) = match changed {
         Ok(both) => both,
         Err(f) => {

@@ -63,8 +63,9 @@ pub(super) async fn stop(ctx: &Ctx, meta: &mut Meta, row: Row) -> Result<Respons
         return Err(e);
     }
     let stopped_row = app.row(row.id)?;
-    let show_grants = app.client(&ctx.client).has_caps() || !stopped_row.grant_names().is_empty();
-    let mut o = object(&app.cfg, &stopped_row, live.as_ref(), show_grants);
+    let cfg = app.cfg();
+    let show_grants = cfg.client(&ctx.client).has_caps() || !stopped_row.grant_names().is_empty();
+    let mut o = object(&cfg, &stopped_row, live.as_ref(), show_grants);
     o["usage"] = usage;
     Ok(Json(o).into_response())
 }
@@ -80,6 +81,7 @@ pub(super) async fn protected(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) 
     };
     // Judged on the row as it stands once this call's turn comes.
     let (_held, row) = locked(ctx, &row).await?;
+    let cfg = app.cfg();
     if row.protected != on {
         if on {
             if !row.persistent {
@@ -93,40 +95,28 @@ pub(super) async fn protected(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) 
         // client cannot both take the last place.
         let db = app.db();
         if on {
-            app.check_protect_cap(&db, &row.client)?;
+            crate::App::check_protect_cap(&cfg, &db, &row.client)?;
         } else {
-            app.check_unprotect_cap(&db, &row.client)?;
+            crate::App::check_unprotect_cap(&cfg, &db, &row.client)?;
         }
         db.set_protected(row.id, on)?;
     }
     audit(ctx, meta, kind::PROTECT, None, json!({"protected": on, "was": row.protected}));
-    reply(app, row.id).await
+    reply(app, &cfg, row.id).await
 }
 
 /// `POST …/extend`, of a running session.
 pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> Result<Response, BrokerError> {
     let app = &ctx.app;
-    let a = app.client(&ctx.client);
     let (m, n) = read_json(body, false).await?;
     meta.bytes_in = n;
     let asked = m.get("ms").and_then(Value::as_u64);
-    let ms = match (m.len(), asked) {
-        (1, Some(ms)) if ms > 0 => match a.extend_max_ms() {
-            Some(max) => ms.min(max),
-            // A trusted client with no extend limit: not clamped, and refused only past
-            // the broker's ceiling; the runner's `too_long` judges the session's end.
-            None if ms > rules::TIME_CEILING_MS => {
-                return Err(rules::past_ceiling("ms", ms, rules::TIME_CEILING_MS))
-            }
-            None => ms,
-        },
-        _ => {
-            return Err(BrokerError::bad(
-                "body must be {\"ms\": <positive integer>}",
-            ))
-        }
-    };
+    // Judged before the turn, its refusals first; clamped again under it.
+    extend_ms(&app.cfg(), &ctx.client, m.len(), asked)?;
     let (_held, row) = locked(ctx, &row).await?;
+    // The clamp and the lifetime cap by one version, the one in force under the turn.
+    let cfg = app.cfg();
+    let ms = extend_ms(&cfg, &ctx.client, m.len(), asked)?;
     // The body was read before the turn came: a stop may have landed meanwhile.
     session(&row)?;
     fill_legacy_times(app, &row).await?;
@@ -148,7 +138,7 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
     // Only now the lifetime cap: a session past its end is not running, whatever room it had.
     // At the cap, a guest that has ended or is ending (the sweep has not marked it) is also
     // not running, which comes first: the runner is asked, on this path only.
-    let left = match lifetime_left(app, &row).await {
+    let left = match lifetime_left(app, &cfg, &row).await {
         Ok(left) => left,
         Err(e) => {
             // The read fails as any runner call does (a guest the runner no longer has is
@@ -201,5 +191,20 @@ pub(super) async fn extend(ctx: &Ctx, meta: &mut Meta, row: Row, body: Body) -> 
         }
         Err(e) => return Err(app.runner_err(&row, e, "an extend")),
     }
-    reply(app, row.id).await
+    reply(app, &cfg, row.id).await
+}
+
+/// What an extend of `asked` ms moves the end by, before the lifetime cap: the body of `len`
+/// keys judged, and clamped to the client's `extend_max_ms`.
+fn extend_ms(cfg: &crate::config::Config, client: &str, len: usize, asked: Option<u64>) -> Result<u64, BrokerError> {
+    match (len, asked) {
+        (1, Some(ms)) if ms > 0 => match cfg.client(client).extend_max_ms() {
+            Some(max) => Ok(ms.min(max)),
+            // A trusted client with no extend limit: not clamped, and refused only past
+            // the broker's ceiling; the runner's `too_long` judges the session's end.
+            None if ms > rules::TIME_CEILING_MS => Err(rules::past_ceiling("ms", ms, rules::TIME_CEILING_MS)),
+            None => Ok(ms),
+        },
+        _ => Err(BrokerError::bad("body must be {\"ms\": <positive integer>}")),
+    }
 }

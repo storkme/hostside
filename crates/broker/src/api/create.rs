@@ -32,13 +32,16 @@ pub(super) async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Res
     // The client's own capabilities (proposal 0013), taken out of the body here, before it is
     // echoed or logged by anything below, and held apart from the body every attempt re-reads
     // (H-56): who may send it and its shape are judged here, once for the whole call.
-    let own_part = rules::take_own(ctx.app.client(&ctx.client), &mut m)?;
+    let own_part = rules::take_own(ctx.app.cfg().client(&ctx.client), &mut m)?;
     meta.bytes_in = bytes;
     let payload = serde_json::to_vec(&Value::Object(m)).map_err(|_| BrokerError::internal())?;
-    let runner = ctx.app.cfg.runner(&ctx.client);
-    let mut room = RoomWait::new(ctx, wait_ms, crate::waiting::Kind::Create, runner);
-    let call = Call { ctx, a: ctx.app.client(&ctx.client), arrival: room.arrival, waiting: wait_ms.is_some(), own_part: own_part.as_ref() };
+    // A client's runner needs a restart to change: every version names the same.
+    let runner = ctx.app.runner(&ctx.client).name.clone();
+    let mut room = RoomWait::new(ctx, wait_ms, crate::waiting::Kind::Create, &runner);
     loop {
+        // Each attempt reads the config in force when it begins: one queued is judged by what
+        // is in force when its turn comes.
+        let call = Call { ctx, cfg: ctx.app.cfg(), arrival: room.arrival, waiting: wait_ms.is_some(), own_part: own_part.as_ref(), swapped: Default::default() };
         room.attempt_begins(meta);
         let body = Body::from(payload.clone());
         let result = create_attempt(&call, meta, body).await;
@@ -47,14 +50,17 @@ pub(super) async fn create(ctx: &Ctx, meta: &mut Meta, body: Body) -> Result<Res
         let Err(e) = result else {
             return result;
         };
-        room.wait(meta, e).await?;
+        if call.was_swapped() {
+            continue;
+        }
+        room.wait(&call.cfg, meta, e).await?;
     }
 }
 
 /// One attempt of a create. Three guards outlive a step: the environment's shared hold and the
 /// source's turn, until the runner has answered the copy, and the new sandbox's turn, to the end.
 async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<Response, BrokerError> {
-    let Call { ctx, a, .. } = *call;
+    let (ctx, a) = (call.ctx, call.a());
     meta.sandbox = None;
     // `hostside_create_seconds`: from here to the guest running.
     let began = Instant::now();
@@ -63,13 +69,15 @@ async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<
     meta.bytes_in = n;
 
     time_limits_have_a_list(&m)?;
-    let from_env = environment_asked(ctx, &mut m).await?;
+    let from_env = environment_asked(call, &mut m).await?;
     let mut asked = Asked::read(call, m)?;
     if let Some(from) = &from_env {
         asked.judge_environment(call, &from.env)?;
     }
     let runner = app.runner(&ctx.client);
     let src_held = source_turn(ctx, &asked.plan).await?;
+    #[cfg(feature = "test-hooks")]
+    app.before_admission().await;
     let mut new = write_starting(call, &mut asked, from_env.as_ref().map(|from| &from.env), &runner.name)?;
     meta.sandbox = Some(new.name.clone());
     // The budget's running place is taken (a `starting` row counts): this call no longer waits for it.
@@ -107,7 +115,7 @@ async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<
     info!(client = %ctx.client, sandbox = %new.name, profile = %profiles::network_text(&plan.profiles, &plan.names), persistent = plan.persistent, "created");
     if new.tainted {
         if let Some(how) = opened(a, &asked.whole, &plan.grants, "created off deny-all from a tainted sandbox", "created with egress grants from a tainted sandbox") {
-            let shown = crate::net_grants::now(&app.cfg, &row);
+            let shown = crate::net_grants::now(&call.cfg, &row);
             app.tainted_open(&ctx.client, &new.name, &shown.list, &shown.names, how);
         }
     }
@@ -116,7 +124,7 @@ async fn create_attempt(call: &Call<'_>, meta: &mut Meta, body: Body) -> Result<
     if undone {
         undo_create(app, &ctx.client, &new.name, &row).await;
     }
-    Ok((StatusCode::CREATED, Json(answer(app, a, asked, &row, &live))).into_response())
+    Ok((StatusCode::CREATED, Json(answer(&call.cfg, a, asked, &row, &live))).into_response())
 }
 
 /// `for_ms` and `until` go beside a stated list of grants alone, judged on the body as sent: an
@@ -140,8 +148,8 @@ struct FromEnv {
 /// A create from an environment (SPEC.md, *A create from an environment*): its `source`
 /// alone first, then the client's environments lock shared, held until the runner answers
 /// the copy, then the environment read, its runner, its defaults merged by group.
-async fn environment_asked(ctx: &Ctx, m: &mut Map<String, Value>) -> Result<Option<FromEnv>, BrokerError> {
-    let app = &ctx.app;
+async fn environment_asked(call: &Call<'_>, m: &mut Map<String, Value>) -> Result<Option<FromEnv>, BrokerError> {
+    let (ctx, app) = (call.ctx, &call.ctx.app);
     let Some(Value::Object(source)) = m.get("source") else { return Ok(None) };
     if !source.contains_key("environment") {
         return Ok(None);
@@ -156,7 +164,7 @@ async fn environment_asked(ctx: &Ctx, m: &mut Map<String, Value>) -> Result<Opti
     };
     let hold = app.env_lock(&ctx.client).read_owned().await;
     let env = app.db().env(&ctx.client, &env_name)?.ok_or_else(|| BrokerError::not_found("environment"))?;
-    if env.runner != app.cfg.runner(&ctx.client) {
+    if env.runner != call.cfg.runner(&ctx.client) {
         return Err(BrokerError::refused(
             "this environment's disk is on another host than the one this client's sandboxes now run on; a disk is not copied between hosts",
         ));
@@ -204,14 +212,15 @@ impl Asked {
         // client's menu has it, left out with a reason where neither does. What the create states
         // is `grants`, judged as ever; the names the menu has among the kept ones are judged alone
         // against the create's limit, at its judging place (`judge_against`).
-        let rules::Wants { menu: wanted, left_out, read: wants_read } = rules::take_wants(call.a, &mut m, &own_names)?;
+        let (cfg, a) = (&*call.cfg, call.a());
+        let rules::Wants { menu: wanted, left_out, read: wants_read } = rules::take_wants(a, &mut m, &own_names)?;
         let net = match m.remove("network") {
-            Some(v) => crate::net_grants::parse_create(call.a, &v, now_ms(), app.cfg.sweep.network_warn_secs * 1000)?,
+            Some(v) => crate::net_grants::parse_create(a, &v, now_ms(), cfg.sweep.network_warn_secs * 1000)?,
             None => crate::net_grants::Grants::new(),
         };
-        let plan = rules::plan_create(&app.cfg, &call.ctx.client, &app.secrets, &m, &own_names)?;
-        crate::net_grants::within_limits(call.a, &net, &plan.profile)?;
-        let whole = crate::net_grants::union_with(call.a, &plan.profile, &net);
+        let plan = rules::plan_create(cfg, &call.ctx.client, &app.secrets, &m, &own_names)?;
+        crate::net_grants::within_limits(a, &net, &plan.profile)?;
+        let whole = crate::net_grants::union_with(a, &plan.profile, &net);
         // The time limits are judged over every name the create listed, the ones left out above too:
         // a bad entry is refused whoever it is for. Then those names' go with them.
         if let Some(Value::Array(names)) = m.get_mut("grants") {
@@ -237,7 +246,7 @@ impl Asked {
     /// grants that remain, each no wider than the record allows this client. A copy takes the
     /// scopes this create gives it, not the record's.
     fn judge_against(&mut self, call: &Call, record: Record) -> Result<(), BrokerError> {
-        let a = call.a;
+        let a = call.a();
         let (profile, allow, revoked) = match record {
             Record::Environment(env) => (&env.profile, env.allow.as_deref(), false),
             Record::Sandbox(src) => (&src.profile, src.allow.as_deref(), src.revoked),
@@ -245,8 +254,8 @@ impl Asked {
         // Against what the source may reach now, every grant's: an environment keeps `default`
         // alone. The copy's own network is its `default` and the grants its create states.
         let now = match record {
-            Record::Environment(_) => profiles::now(&call.ctx.app.cfg, &call.ctx.client, profile, allow),
-            Record::Sandbox(src) => crate::net_grants::now(&call.ctx.app.cfg, src),
+            Record::Environment(_) => profiles::now(&call.cfg, &call.ctx.client, profile, allow),
+            Record::Sandbox(src) => crate::net_grants::now(&call.cfg, src),
         };
         self.widened |= profiles::judge_switch(a, &now, &self.plan.profiles, &self.plan.names, &self.whole, revoked)?;
         let (grants, scopes) = match record {
@@ -367,9 +376,14 @@ struct Starting {
 /// Judges what the source is now and the client's counts, and writes the `starting` row, all under
 /// one database guard: no other call takes the place, or changes the source, in between.
 fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &str) -> Result<Starting, BrokerError> {
-    let Call { ctx, a, arrival, own_part, .. } = *call;
-    let app = &ctx.app;
+    let Call { ctx, arrival, own_part, .. } = *call;
+    let (app, a) = (&ctx.app, call.a());
     let mut db = app.db();
+    // Under the guard that orders the row's write: the version judged by is the one in force,
+    // or the attempt begins again on the new one, nothing written.
+    if !call.still_in_force() {
+        return Err(BrokerError::internal());
+    }
     let copied = match (asked.plan.source_from.clone(), env) {
         (Some(from), _) => judge_source(call, &db, asked, &from)?,
         // The copy is the environment's size, or larger when the create says so.
@@ -391,7 +405,7 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
                 format!("Sandbox name {name} was already used by this client; names stay reserved after deletion")));
         }
     }
-    app.check_caps(&db, &ctx.client, plan.persistent, arrival)?;
+    app.check_caps(&call.cfg, &db, &ctx.client, plan.persistent, arrival)?;
     #[cfg(feature = "test-hooks")]
     app.admission_gate();
     let n = db.next_id()?;
@@ -423,7 +437,7 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
         // HS-111: the operator's ask for this session's boot (the client's setting alone),
         // remembered apart from whether the field can be sent to this runner, as the guest
         // options (`make_guest`) say it.
-        app.asks_connections(&ctx.client),
+        App::asks_connections(&call.cfg, &ctx.client),
     )?;
     // Register while the database lock still protects the newly inserted row from the sweep.
     let creating = app.creating(id);
@@ -444,7 +458,8 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
 /// The runner makes the disk and boots, and answers once the agent said
 /// ready: 201 only once the guest runs. With its answer, when the session started.
 async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Starting, env: Option<&Env>, runner: &runner::Runner) -> (i64, Result<Guest, RunnerError>) {
-    let Call { ctx, a, own_part, .. } = *call;
+    let Call { ctx, own_part, .. } = *call;
+    let a = call.a();
     let plan = &asked.plan;
     let (names, any_name) = asked.whole.runner_names();
     let disk = match &new.copy_of {
@@ -467,10 +482,10 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
         limits: &plan.limits,
         own_granted: &plan.own_granted,
         // HS-111: the client's setting, to a runner whose health said it keeps records.
-        audit_connections: ctx.app.audits_connections(&ctx.client, &runner.name),
+        audit_connections: ctx.app.audits_connections(&call.cfg, &ctx.client, &runner.name),
         own_part,
-        share_base_image: ctx.app.asks_shared_image(&ctx.client),
-        guest_cache_keep_mib: ctx.app.cache_keep_of(&ctx.client),
+        share_base_image: App::asks_shared_image(&call.cfg, &ctx.client),
+        guest_cache_keep_mib: App::cache_keep_of(&call.cfg, &ctx.client),
     }
     .opts(a);
     // Refused rather than booted without it: a runner whose health did not say it can boot
@@ -532,8 +547,8 @@ async fn running_guest(call: &Call<'_>, meta: &mut Meta, plan: &rules::CreatePla
                 meta.sandbox = None;
                 // The probe row held one of the budget's running places while the runner was asked:
                 // calls waiting for that place are woken now, whatever this call does next.
-                if app.cfg.clients.contains_key(&*ctx.client) {
-                    let budget = app.cfg.budget_name(&ctx.client).to_string();
+                if call.cfg.clients.contains_key(&*ctx.client) {
+                    let budget = call.cfg.budget_name(&ctx.client).to_string();
                     app.waiting.wake_head(&crate::waiting::WaitFor::Running(budget), Some(arrival));
                 }
             } else {
@@ -653,7 +668,8 @@ async fn make_directory(app: &App, meta: &mut Meta, row: &Row) -> Result<(), Bro
 async fn clone_source(app: &App, meta: &mut Meta, row: &Row, git: &rules::GitSource) -> Result<(), BrokerError> {
     // One budget for every step (the clone alone, or the four of a commit id: `GitSource::steps`),
     // so a create from a commit takes no longer than one from a branch.
-    let until = Instant::now() + Duration::from_secs(app.cfg.limits.clone_secs);
+    // Read as the clone begins, after the boot's wait.
+    let until = Instant::now() + Duration::from_secs(app.cfg().limits.clone_secs);
     // A step's answer when the budget before it was spent: as one that ran out of it.
     let spent = || {
         Ok(PlainExit { code: None, signal: None, spawn_failed: false, stdout_tail: vec![], stderr_tail: vec![], timed_out: true })
@@ -800,9 +816,9 @@ fn audit_details(a: &ClientCfg, asked: &Asked, disk_mb: i64, origin: Option<&(St
 /// The create's answer: the sandbox object, and, when a `wants` was read, what was left out, its
 /// names in order (HS-216): the key is this answer's alone — not stored, and in no other
 /// sandbox object.
-fn answer(app: &App, a: &ClientCfg, asked: Asked, row: &Row, live: &Live) -> Value {
+fn answer(cfg: &crate::config::Config, a: &ClientCfg, asked: Asked, row: &Row, live: &Live) -> Value {
     let show_grants = a.has_caps() || !row.grant_names().is_empty();
-    let mut answer = object(&app.cfg, row, Some(live), show_grants);
+    let mut answer = object(cfg, row, Some(live), show_grants);
     if asked.wants_read {
         let mut left_out = asked.left_out;
         left_out.sort();

@@ -2295,8 +2295,7 @@ async fn a_warning_not_written_is_not_given_and_nothing_is_deleted() {
 
 #[tokio::test]
 async fn stale_creates_fail_and_stale_notices_count() {
-    // A notice is stale after five minutes here, so the sweep's clock moves
-    // minutes, not days (the month's CPU gauge is the sweep's month).
+    // A notice is stale after five minutes here, so the sweep's clock moves minutes, not days.
     let h = start_with(|s| s.replace("delete_delay_ms = 0", "delete_delay_ms = 0\nnotice_stale_secs = 300")).await;
     h.db()
         .execute(
@@ -2318,10 +2317,12 @@ async fn stale_creates_fail_and_stale_notices_count() {
         m.contains("hostside_unacked_notices{client=\"assistant\"} 1"),
         "{m}"
     );
-    assert!(
-        m.contains("hostside_cpu_ms_month{client=\"assistant\"} 1433"),
-        "{m}"
-    );
+    // The gauge is of the sweep's month, which in a month's last minutes is not the one the
+    // CPU was charged in: so it is held to the ledger's days of that month.
+    let month = hostsided::month(hostsided::now() + 17 * MIN);
+    let charged = h.sql::<i64>(&format!("SELECT COALESCE(SUM(cpu_ms), 0) FROM usage WHERE agent = 'assistant' AND day LIKE '{month}-%'"));
+    assert!(m.contains(&format!("hostside_cpu_ms_month{{client=\"assistant\"}} {charged}")), "{charged}: {m}");
+    assert_eq!(h.sql::<i64>("SELECT SUM(cpu_ms) FROM usage"), 1433);
     assert_eq!(h.sql::<i64>("SELECT stale_logged FROM notices"), 1);
 }
 

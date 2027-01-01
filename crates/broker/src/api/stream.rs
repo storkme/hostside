@@ -205,7 +205,7 @@ struct StreamFinish {
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
     upgraded: bool,
-    _slot: tokio::sync::OwnedSemaphorePermit,
+    _slot: crate::places::Place,
 }
 
 impl Drop for StreamFinish {
@@ -540,7 +540,7 @@ async fn relay_stream(
     client_name: Arc<str>,
     sandbox: String,
     row_id: i64,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: crate::places::Place,
 ) {
     let bytes_in = Arc::new(AtomicU64::new(0));
     let bytes_out = Arc::new(AtomicU64::new(0));

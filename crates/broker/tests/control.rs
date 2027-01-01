@@ -817,7 +817,7 @@ async fn a_release_warns_before_a_due_delete() {
     let h = start_ctl().await;
     let name = h.create("assistant", json!({"persistent": true})).await;
     h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
-    let warn = h.app.cfg.sweep.persistent_warn_secs;
+    let warn = h.app.cfg().sweep.persistent_warn_secs;
     h.sql_exec(
         "UPDATE sandboxes SET last_used = ?1 WHERE name = ?2",
         rusqlite::params![hostsided::now() - 30 * 86_400, &name],
@@ -844,7 +844,7 @@ async fn the_admin_shows_holds() {
     h.ctl("POST", &ctl(&format!("/{name}/stop")), None).await;
     let out = hostsided::admin::ps_text(
         &rusqlite::Connection::open(h.dir.join("broker.db")).unwrap(),
-        &h.app.cfg,
+        &h.app.cfg(),
         &Default::default(),
         0,
     )
@@ -1171,7 +1171,7 @@ async fn the_admin_shows_environments() {
     };
     live.insert("host1".to_string(), Ok(guests));
     let conn = rusqlite::Connection::open(h.dir.join("broker.db")).unwrap();
-    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &live, hostsided::now_ms()).unwrap();
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg(), &live, hostsided::now_ms()).unwrap();
     let lines: Vec<&str> = out.lines().collect();
     let at = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}: {out}"));
     let env_line = lines[at("environment chatbot-a/rust-web")];
@@ -1198,17 +1198,17 @@ async fn the_admin_shows_environments() {
     let mut endless = std::collections::BTreeMap::new();
     endless.insert("host1".to_string(), Ok(no_end));
     assert_eq!(ps(&endless)["sandboxes"][0]["on_runner"]["deadline"], "none");
-    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &endless, hostsided::now_ms()).unwrap();
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg(), &endless, hostsided::now_ms()).unwrap();
     assert!(out.lines().any(|l| l.contains(&running) && l.contains("running, no end, ")), "{out}");
     // A runner that did not answer: `?`; one whose list lacks the disk: `missing`.
     let mut down = std::collections::BTreeMap::new();
     down.insert("host1".to_string(), Err("down".to_string()));
-    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &down, hostsided::now_ms()).unwrap();
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg(), &down, hostsided::now_ms()).unwrap();
     assert!(out.lines().any(|l| l.contains("environment chatbot-a/rust-web") && l.ends_with('?')), "{out}");
     assert_eq!(ps(&down)["sandboxes"][0]["on_runner"], json!({"state": "unknown", "deadline": null, "disk_used_bytes": null}));
     let mut empty = std::collections::BTreeMap::new();
     empty.insert("host1".to_string(), Ok(Default::default()));
-    let out = hostsided::admin::ps_text(&conn, &h.app.cfg, &empty, hostsided::now_ms()).unwrap();
+    let out = hostsided::admin::ps_text(&conn, &h.app.cfg(), &empty, hostsided::now_ms()).unwrap();
     assert!(out.lines().any(|l| l.contains("environment chatbot-a/rust-web") && l.ends_with("missing")), "{out}");
     assert_eq!(ps(&empty)["sandboxes"][0]["on_runner"]["state"], "missing");
     assert_eq!(ps(&Default::default())["sandboxes"][0]["on_runner"], Value::Null, "a runner not asked");

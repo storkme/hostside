@@ -384,7 +384,7 @@ async fn long_calls_cap_enforced_and_released_on_close() {
 async fn exempt_from_stream_byte_cap() {
     let h = start().await;
     // base_config sets stream_byte_cap = 4096.
-    assert_eq!(h.app.cfg.limits.stream_byte_cap, 4096);
+    assert_eq!(h.app.cfg().limits.stream_byte_cap, 4096);
     let name = h.create("assistant", json!({})).await;
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();

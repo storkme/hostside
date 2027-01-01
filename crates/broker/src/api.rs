@@ -71,7 +71,7 @@ pub struct Ctx {
     pub client: Arc<str>,
     /// The client's uploads that may hold a body at once: as many as it may have sandboxes
     /// (`workspaces_max`). A ceiling only: see the upload's own turn in `files::put`.
-    pub uploads: Arc<tokio::sync::Semaphore>,
+    pub(crate) uploads: Arc<crate::places::Places>,
 }
 
 /// What a call spent, per step, in ms: `Server-Timing`.
@@ -403,10 +403,12 @@ async fn dispatch(
                 db.rows(&format!("agent = ?1 AND {VISIBLE}"), params![&*ctx.client])?
             };
             let live = live_map(ctx.app.as_ref(), &rows).await;
-            let a = ctx.app.client(&ctx.client);
+            // The answer's version, read after the runner's: every object in it by the same.
+            let cfg = ctx.app.cfg();
+            let a = cfg.client(&ctx.client);
             let all: Vec<Value> = rows
                 .iter()
-                .map(|r| object(&ctx.app.cfg, r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty()))
+                .map(|r| object(&cfg, r, live.get(&r.id), a.has_caps() || !r.grant_names().is_empty()))
                 .collect();
             Ok(Json(json!({"sandboxes": all})).into_response())
         }
@@ -830,12 +832,13 @@ async fn live_map(app: &App, rows: &[Row]) -> BTreeMap<i64, Live> {
     out
 }
 
-/// The row read again and answered with its live fields.
-async fn reply(app: &App, id: i64) -> Result<Response, BrokerError> {
+/// The row read again and answered with its live fields, by `cfg`: the version of the decision
+/// it answers.
+async fn reply(app: &App, cfg: &crate::config::Config, id: i64) -> Result<Response, BrokerError> {
     let row = app.row(id)?;
     let live = live_of(app, &row).await;
-    let show_grants = app.client_has_caps(&row.client) || !row.grant_names().is_empty();
-    Ok(Json(object(&app.cfg, &row, Some(&live), show_grants)).into_response())
+    let show_grants = App::client_has_caps(cfg, &row.client) || !row.grant_names().is_empty();
+    Ok(Json(object(cfg, &row, Some(&live), show_grants)).into_response())
 }
 
 /// A create's or a resume's wait for room, over all of its attempts. The call makes an attempt
@@ -853,7 +856,7 @@ struct RoomWait<'a> {
     arrival: u64,
     /// Both from the call's first wait until its end, over the attempts between: see `Drop`.
     place: Option<crate::waiting::QueuePlace<'a>>,
-    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    slot: Option<crate::places::Place>,
 }
 
 impl Drop for RoomWait<'_> {
@@ -893,14 +896,15 @@ impl<'a> RoomWait<'a> {
     /// After an attempt that was refused with `e`. A refusal for room, of a call that sent
     /// `wait_ms`, waits in that room's queue: `Ok` when the call is to try again, and an error
     /// when its time is up or its client has hung up. Any other refusal comes straight back.
-    /// The caller holds no lock over this.
-    async fn wait(&mut self, meta: &Meta, e: BrokerError) -> Result<(), BrokerError> {
+    /// The caller holds no lock over this. `cfg` is the attempt's, whose refusal `e` is: the
+    /// queue is the one of the room it was refused by.
+    async fn wait(&mut self, cfg: &crate::config::Config, meta: &Meta, e: BrokerError) -> Result<(), BrokerError> {
         let app = &self.ctx.app;
         let (Some((cap, scope)), Some(deadline)) = (e.cap, self.deadline) else {
             return Err(e);
         };
         let key = match cap {
-            crate::error::cap::RUNNING => crate::waiting::WaitFor::Running(app.cfg.budget_name(&self.ctx.client).to_string()),
+            crate::error::cap::RUNNING => crate::waiting::WaitFor::Running(cfg.budget_name(&self.ctx.client).to_string()),
             // The operator's drain waits in the queue a full host has.
             crate::error::cap::CAPACITY | crate::error::cap::DRAINING => crate::waiting::WaitFor::Capacity(self.runner.to_string()),
             _ => return Err(e),
@@ -1115,9 +1119,10 @@ async fn swap_grants(app: &App, row: &Row, next: &[String], grants: &Value, own_
 }
 
 // Caller holds the row's turn. Expiry and PUT share the runner, fail-closed write and audit.
-async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Option<&mut Timings>) -> Result<(), BrokerError> {
+// `cfg` is read under that turn: the grants it writes are of the version in force there.
+async fn change_grants(app: &App, cfg: &crate::config::Config, row: &Row, change: GrantChange, timings: Option<&mut Timings>) -> Result<(), BrokerError> {
     let GrantChange { next, own_granted, scopes, limits, until, widened, timed_out } = change;
-    let client = app.cfg.clients.get(&row.client);
+    let client = cfg.clients.get(&row.client);
     let cur = row.menu_grants();
     let cur_scopes = row.grant_scopes()?;
     let cur_limits = row.grant_limits()?;
@@ -1149,7 +1154,7 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     }
     if !until.is_empty() { app.grant_due.notify_one(); }
     if row.tainted && client.is_some_and(|a| !a.has_egress_grant(&cur) && a.has_egress_grant(&next)) {
-        let whole = crate::net_grants::now(&app.cfg, row);
+        let whole = crate::net_grants::now(cfg, row);
         app.tainted_open(&row.client, &row.name, &whole.list, &whole.names, "added egress grant");
     }
     let mut details = json!({"from": row.grant_names(), "to": to});
@@ -1163,11 +1168,12 @@ async fn change_grants(app: &App, row: &Row, change: GrantChange, timings: Optio
     Ok(())
 }
 
-// Caller owns the turn and has reread the row. This is also used before a resume.
-pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerError> {
+// Caller owns the turn, has reread the row, and read `cfg` under the turn. This is also used
+// before a resume.
+pub(crate) async fn expire_grants(app: &App, cfg: &crate::config::Config, row: &Row) -> Result<bool, BrokerError> {
     // The named network grants first (proposal 0019), then the capabilities, on the row as it
     // then stands.
-    let net = net::expire_net_grants(app, row).await?;
+    let net = net::expire_net_grants(app, cfg, row).await?;
     let fresh;
     let row = if net {
         fresh = app.row(row.id)?;
@@ -1187,7 +1193,7 @@ pub(crate) async fn expire_grants(app: &App, row: &Row) -> Result<bool, BrokerEr
     let mut limits = row.grant_limits()?;
     scopes.retain(|name, _| next.contains(name));
     limits.retain(|name, _| next.contains(name));
-    change_grants(app, row, GrantChange { next, own_granted, scopes, limits, until, widened: false, timed_out: true }, None).await?;
+    change_grants(app, cfg, row, GrantChange { next, own_granted, scopes, limits, until, widened: false, timed_out: true }, None).await?;
     Ok(true)
 }
 
@@ -1333,7 +1339,7 @@ async fn sandbox_op(
         SandboxOp::Resume => resume::resume(ctx, meta, name, body).await,
         SandboxOp::Get => {
             let row = own_row(ctx, meta, name)?;
-            reply(app, row.id).await
+            reply(app, &app.cfg(), row.id).await
         }
         // The table's record, whatever the sandbox's state: a stopped
         // sandbox's commands are read as they ended.
@@ -1467,7 +1473,7 @@ async fn fill_legacy_times(app: &App, row: &Row) -> Result<(), BrokerError> {
 /// the client's `timeout_max_ms`; a resume starts a new session and a new
 /// lifetime. With no room left, `broker_quota` (`cap: lifetime`). The caller has run
 /// `fill_legacy_times` and checked the session has not already expired.
-async fn lifetime_left(app: &App, row: &Row) -> Result<Option<u64>, BrokerError> {
+async fn lifetime_left(app: &App, cfg: &crate::config::Config, row: &Row) -> Result<Option<u64>, BrokerError> {
     let now = app.row(row.id)?;
     let (Some(start), Some(end)) = (now.started_ms, now.expires_ms) else {
         return Err(BrokerError::upstream(
@@ -1476,7 +1482,7 @@ async fn lifetime_left(app: &App, row: &Row) -> Result<Option<u64>, BrokerError>
     };
     // No `timeout_max_ms` (a trusted client's): no room to compute; the runner's
     // `max_lifetime_secs` bounds the deadline and its `too_long` says so.
-    let Some(max) = app.client(&row.client).timeout_max_ms() else { return Ok(None) };
+    let Some(max) = cfg.client(&row.client).timeout_max_ms() else { return Ok(None) };
     let max = max as i64;
     match max - (end - start) {
         left if left > 0 => Ok(Some(left as u64)),
@@ -1650,7 +1656,7 @@ fn console_not_found(row: &Row, status: u16) -> BrokerError {
 /// The console's bytes as lines: each piece the runner sends, decoded as a command's output
 /// is ([`take_text`], an incomplete character carried to the next), then the rest of the
 /// carry and the `cut` line. A body that breaks off ends the stream without its last line.
-fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: tokio::sync::OwnedSemaphorePermit) -> Response {
+fn console_lines(ctx: &Ctx, row: &Row, con: crate::runner::Console, slot: crate::places::Place) -> Response {
     struct State {
         con: crate::runner::Console,
         carry: Vec<u8>,
@@ -1716,7 +1722,7 @@ struct Finish {
     plain: Option<crate::PlainExec>,
     /// File transfer audit is finalized on completion or client disconnect.
     file_audit: Option<(String, bool)>,
-    _slot: tokio::sync::OwnedSemaphorePermit,
+    _slot: crate::places::Place,
 }
 
 impl Finish {
@@ -1725,7 +1731,7 @@ impl Finish {
         op: &'static str,
         row: &Row,
         bytes_in: u64,
-        slot: tokio::sync::OwnedSemaphorePermit,
+        slot: crate::places::Place,
     ) -> Self {
         ctx.app.begin_use(row.id);
         let (app, client, sandbox) = (ctx.app.clone(), ctx.client.clone(), row.name.clone());
@@ -1808,7 +1814,7 @@ fn raw_stream(
     ctx: &Ctx,
     row: &Row,
     ag: Agent,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: crate::places::Place,
     size: u64,
     path: String,
 ) -> Response {

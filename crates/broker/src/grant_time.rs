@@ -28,10 +28,10 @@ pub(crate) struct Timer {
 
 impl Timer {
     /// When the row is next acted on: now while its names are unsent, else at its earliest end.
-    fn end_of(&self, app: &App, row: &crate::db::Row) -> Result<Option<i64>, crate::error::BrokerError> {
+    fn end_of(&self, cfg: &crate::config::Config, row: &crate::db::Row) -> Result<Option<i64>, crate::error::BrokerError> {
         match self.is_unsent(row.id) {
             true => Ok(Some(0)),
-            false => earliest_end(&app.cfg, row),
+            false => earliest_end(cfg, row),
         }
     }
 
@@ -39,11 +39,12 @@ impl Timer {
         self.unsent.as_ref().is_some_and(|u| u.contains(&id))
     }
 
-    /// What is over is ended, and the names of a row not yet sent them are.
-    async fn act(&mut self, app: &App, row: &crate::db::Row) -> Result<(), crate::error::BrokerError> {
-        api::expire_grants(app, row).await?;
+    /// What is over is ended, and the names of a row not yet sent them are, by `cfg`, read under
+    /// the row's turn.
+    async fn act(&mut self, app: &App, cfg: &crate::config::Config, row: &crate::db::Row) -> Result<(), crate::error::BrokerError> {
+        api::expire_grants(app, cfg, row).await?;
         if self.is_unsent(row.id) {
-            api::send_network(app, &app.row(row.id)?).await?;
+            api::send_network(app, cfg, &app.row(row.id)?).await?;
             if let Some(u) = self.unsent.as_mut() {
                 u.remove(&row.id);
             }
@@ -76,9 +77,12 @@ impl Timer {
             self.unsent = Some(rows.iter().filter(|r| r.status == "running" && r.net_grants.is_some()).map(|r| r.id).collect());
         }
         let mut next = Instant::now() + Duration::from_secs(60);
+        // When each row is due, by the version in force as the pass begins; a row due is acted on
+        // by the one in force under its turn (`App::cfg`).
+        let scan = app.cfg();
         for candidate in rows {
             let id = candidate.id;
-            match self.end_of(app, &candidate) {
+            match self.end_of(&scan, &candidate) {
                 Ok(Some(end)) if self.next_due(id, end) > Instant::now() => {
                     next = next.min(self.next_due(id, end));
                     continue;
@@ -94,7 +98,8 @@ impl Timer {
                 Ok(row) if row.status != "deleted" => row,
                 _ => continue,
             };
-            let end = match self.end_of(app, &row) {
+            let cfg = app.cfg();
+            let end = match self.end_of(&cfg, &row) {
                 Ok(end) => end,
                 Err(_) => {
                     next = next.min(Instant::now() + Duration::from_secs(5));
@@ -104,14 +109,14 @@ impl Timer {
             let Some(end) = end else { continue };
             let earliest = self.next_due(id, end);
             if earliest <= Instant::now() {
-                if let Err(e) = self.act(app, &row).await {
+                if let Err(e) = self.act(app, &cfg, &row).await {
                     error!(client = %row.client, sandbox = %row.name, code = e.code, "could not expire grants");
                     self.retry.insert(id, (end, Instant::now() + Duration::from_secs(5)));
                 } else {
                     self.retry.remove(&id);
                 }
                 // Recalculate remaining ends after this transition.
-                match app.row(id).and_then(|r| self.end_of(app, &r)) {
+                match app.row(id).and_then(|r| self.end_of(&cfg, &r)) {
                     Ok(until) => if let Some(end) = until {
                         next = next.min(self.next_due(id, end));
                     },

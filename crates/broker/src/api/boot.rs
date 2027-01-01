@@ -1,15 +1,20 @@
 //! What a create and a resume share: the call they are an attempt of, and what a boot is asked.
 
 use super::{runner_grants, Ctx};
-use crate::config::{ClientCfg, Profile};
+use crate::config::{ClientCfg, Config, Profile};
 use crate::runner::{self, RunnerError};
 use crate::{narrow, sandbox_limits};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-/// What every attempt of one create or resume reads of its call.
+/// What one attempt of a create or resume reads of its call: made again for each attempt.
 pub(super) struct Call<'a> {
     pub ctx: &'a Ctx,
-    pub a: &'a ClientCfg,
+    /// The config the attempt reads, the whole of it, read when the attempt begins: after the
+    /// queue's wait, never before. Its admission confirms it under the database guard
+    /// ([`Call::still_in_force`]).
+    pub cfg: Arc<Config>,
     /// The call's place in the order of every queue.
     pub arrival: u64,
     /// It sent `wait_ms`: a refusal for room is not its answer yet.
@@ -18,9 +23,33 @@ pub(super) struct Call<'a> {
     /// [`crate::rules::take_own`] before the first attempt and held in memory alone: carried to
     /// the runner, and written nowhere but the audit row's list of names (H-56).
     pub own_part: Option<&'a runner::OwnBody>,
+    /// Set by `still_in_force` when a swap came between the attempt's start and its admission.
+    pub swapped: AtomicBool,
 }
 
 impl Call<'_> {
+    /// The client's settings in the attempt's config.
+    pub fn a(&self) -> &ClientCfg {
+        self.cfg.client(&self.ctx.client)
+    }
+
+    /// Called under the database guard, before the attempt writes anything: whether the config
+    /// it has judged by is still the one in force. When it is not, the attempt is to begin
+    /// again on the new one, whole (`swapped`), so that what it admits and what it books are
+    /// of the version in force where its write is ordered.
+    pub fn still_in_force(&self) -> bool {
+        let same = Arc::ptr_eq(&self.cfg, &self.ctx.app.cfg());
+        if !same {
+            self.swapped.store(true, Ordering::SeqCst);
+        }
+        same
+    }
+
+    /// The attempt ended for a swap (`still_in_force`), not for its answer.
+    pub fn was_swapped(&self) -> bool {
+        self.swapped.load(Ordering::SeqCst)
+    }
+
     /// The runner had no room, and the call waits for some.
     pub fn waits_for_room(&self, e: &RunnerError) -> bool {
         self.waiting && matches!(e, RunnerError::Refused { code, .. } if code == "limit")

@@ -485,7 +485,7 @@ async fn ps_and_the_control_ls_show_protected() {
     protect(&h, "assistant", &name, true).await;
     let out = hostsided::admin::ps_text(
         &rusqlite::Connection::open(h.dir.join("broker.db")).unwrap(),
-        &h.app.cfg,
+        &h.app.cfg(),
         &Default::default(),
         0,
     )

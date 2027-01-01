@@ -903,7 +903,7 @@ async fn status_counts_environments() {
     assert_eq!(st["usage"]["disk_bytes"], (env["disk_mib"].as_i64().unwrap() + live_mb) << 20);
     // The workspaces_max derived adds environments_max (max_persistent 3, protected_max,
     // environments_max 2, the budget's 2 running).
-    let protected_max = h.app.cfg.clients["chatbot-a"].protected_max;
+    let protected_max = h.app.cfg().clients["chatbot-a"].protected_max;
     assert_eq!(st["caps"]["workspaces_max"], 3 + protected_max + 2 + 2, "{st}");
 }
 
@@ -2008,7 +2008,7 @@ async fn a_runner_gone_from_the_config() {
         format!("{}{}", &t[..at], &t[end..])
     })
     .await;
-    assert!(!again.app.cfg.runners.contains_key("host1"));
+    assert!(!again.app.cfg().runners.contains_key("host1"));
     let r = create_from(&h, "chatbot-a", "e", json!({})).await;
     assert_eq!(rc(&r), (403, "broker_refused".into()), "{}", text(&r));
     let r = h.call("chatbot-a", "DELETE", &ep("e"), None).await;

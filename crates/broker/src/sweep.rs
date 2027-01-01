@@ -7,6 +7,7 @@
 
 use crate::db::{EndRecord, Env, Row, LIVE};
 use crate::audit::kind;
+use crate::config::Config;
 use crate::{end, month, runner, stopped, App};
 
 use rusqlite::params;
@@ -387,14 +388,23 @@ pub(crate) async fn look_early(app: &App, name: &str) {
 /// The wait before the first early look at a runner a pass found away.
 const LOOK_FIRST: Duration = Duration::from_secs(2);
 
+/// Whether the pass's version is still the one in force: asked under a sandbox's lock, or the
+/// database guard, before a pass writes that sandbox's network, or takes a place for it. One
+/// that is not leaves the sandbox to the next pass, which reads the new one (`App::cfg`).
+fn still_in_force(app: &App, cfg: &Arc<Config>) -> bool {
+    Arc::ptr_eq(cfg, &app.cfg())
+}
+
 async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
+    // One version for the whole pass: every time and limit it judges by is of it.
+    let cfg = &app.cfg();
     // The private audit keeps audit.retention_days (ADR-0009).
-    app.prune_audit(now);
+    app.prune_audit(cfg, now);
     // A truncate of the write-ahead log owed since an env was cleared while a reader held it.
     app.db().wipe_wal_owed();
     // A gone or deleted sandbox's last network counts go once their time has passed: its
     // logs_until, or, for a gone one with none, [logs] retention_secs after its last use (HS-59).
-    let retention = i64::try_from(app.cfg.logs.retention_secs).unwrap_or(i64::MAX);
+    let retention = i64::try_from(cfg.logs.retention_secs).unwrap_or(i64::MAX);
     if let Err(e) = app.db().drop_network_past(now, retention) {
         error!(error = %e, "network counts past their time not dropped");
     }
@@ -403,7 +413,7 @@ async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
     // a create the broker is making holds its row (`App::creating`) from `insert_starting`
     // until it is promoted or failed, however long the runner takes to boot the guest, and its
     // row is left `starting` and its guest is never an orphan's.
-    let stale_at = now - app.cfg.sweep.starting_stale_secs;
+    let stale_at = now - cfg.sweep.starting_stale_secs;
     let stale_rows: Vec<(i64, bool)> = app
         .db()
         .conn
@@ -432,7 +442,7 @@ async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
     }
     if stale > 0 {
         let _ = app.db().wipe_wal_if(held);
-        for client in app.cfg.clients.keys() {
+        for client in cfg.clients.keys() {
             app.room_freed(client);
         }
     }
@@ -440,7 +450,7 @@ async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
     let ran = rows(app, "status = 'running'", []);
     let (listed, answered, healths) = list(app).await;
     charge_running(app, now, &ran, &listed);
-    let returned = reconcile(app, &listed, &answered).await;
+    let returned = reconcile(app, cfg, &listed, &answered).await;
     revokes_owed(app, &answered).await;
     // The disks awaiting deletion: a replaced environment's old disk, a deleted one's, whose
     // runner's delete has not yet answered 204 or not_found. The runners where one went have
@@ -451,10 +461,10 @@ async fn pass(app: &Arc<App>, now: i64) -> Vec<String> {
     for row in leftovers {
         app.after_stop(&row).await;
     }
-    running(app, now, &answered).await;
-    persistent(app, now, &returned).await;
-    reclaim_disk(app, now, &healths, &freed, &listed, &returned).await;
-    notices(app, now);
+    running(app, cfg, now, &answered).await;
+    persistent(app, cfg, now, &returned).await;
+    reclaim_disk(app, cfg, now, &healths, &freed, &listed, &returned).await;
+    notices(app, cfg, now);
     app.runners_map().keys().filter(|n| !healths.contains_key(*n)).cloned().collect()
 }
 
@@ -491,7 +501,7 @@ async fn revokes_owed(app: &Arc<App>, answered: &HashSet<String>) {
 }
 
 /// The table and the runners' lists made to agree. The sandboxes it brought back from `gone`.
-async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) -> HashSet<i64> {
+async fn reconcile(app: &Arc<App>, cfg: &Arc<Config>, listed: &HashMap<String, Seen>, answered: &HashSet<String>) -> HashSet<i64> {
     // Read under one hold of the table, so no environment's `PUT` commits between them: its
     // one transaction moves a guest from a live row to an environment (and a replaced one's
     // disk to `disks_to_delete`), and a guest read in neither would be taken for an orphan.
@@ -555,7 +565,7 @@ async fn reconcile(app: &Arc<App>, listed: &HashMap<String, Seen>, answered: &Ha
         futures_util::future::join_all(left.into_iter().map(|(id, seen, ended)| async move {
             // Bounded, as an orphan's delete is. Cut short, a stop still finishes on the runner,
             // and the next pass records the end. Until then the guest counts as left.
-            tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), leave(app, id, seen, ended)).await.unwrap_or(Left::Kept)
+            tokio::time::timeout(crate::agent::waits(ORPHAN_DELETE_WAIT), leave(app, cfg, id, seen, ended)).await.unwrap_or(Left::Kept)
         })),
     );
 
@@ -882,7 +892,7 @@ enum Left {
 /// a kept sandbox's is given back to its client where it can be (HS-320). Any other stays on its
 /// runner, with an error in the log once per start of the broker that says what it is, why it
 /// stays and how it is deleted.
-async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> Left {
+async fn leave(app: &Arc<App>, cfg: &Arc<Config>, id: &str, seen: &Seen, ended: EndRecord) -> Left {
     let Some(r) = app.runners_map().get(&seen.runner) else { return Left::Kept };
     let before = app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or_default();
     // Whether its end is dealt with, by an earlier pass of this broker's.
@@ -891,7 +901,7 @@ async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> Left 
         EndRecord::Undecided(row) => Some(row),
         _ => None,
     };
-    if settled && row.is_none_or(|row| cannot_return(app, row, seen).is_some()) {
+    if settled && row.is_none_or(|row| cannot_return(cfg, row, seen).is_some()) {
         return Left::Kept;
     }
     // Between calls on the sandbox, and only while its row still says what it said: its client
@@ -948,12 +958,17 @@ async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> Left 
     let why = match row {
         None => "",
         Some(_) if !settled => "its guest could not be stopped, or its end not recorded, yet",
-        Some(row) => match give_back(app, row, seen) {
+        Some(row) => match give_back(app, cfg, row, seen) {
             Ok(()) => {
                 app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
                 return Left::Returned(row.id);
             }
-            Err(why) => why,
+            // Not a reason it stays: the next pass judges it, and has the one line to say why.
+            Err(NotBack::Swapped) => {
+                app.left_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), crate::LeftSeen { told: before.told, settled });
+                return Left::Kept;
+            }
+            Err(NotBack::Because(why)) => why,
         },
     };
     // A sandbox's once its end is settled: only then is it known why it stays (what failed until
@@ -974,12 +989,12 @@ async fn leave(app: &Arc<App>, id: &str, seen: &Seen, ended: EndRecord) -> Left 
 
 /// Why a `gone` sandbox whose guest is listed again cannot be `stopped` again, whatever its
 /// client's limits have room for; `None` when it can.
-fn cannot_return(app: &App, row: &Row, seen: &Seen) -> Option<&'static str> {
+fn cannot_return(cfg: &Config, row: &Row, seen: &Seen) -> Option<&'static str> {
     if !row.persistent {
         Some("it was not a kept sandbox")
     } else if row.runner.as_deref() != Some(seen.runner.as_str()) {
         Some("another runner than its own lists it")
-    } else if !app.cfg.clients.contains_key(&row.client) {
+    } else if !cfg.clients.contains_key(&row.client) {
         // Back under the time limits of a client nobody configured, it would be deleted.
         Some("its client is not in the config")
     } else {
@@ -987,36 +1002,53 @@ fn cannot_return(app: &App, row: &Row, seen: &Seen) -> Option<&'static str> {
     }
 }
 
+/// Why [`give_back`] did not: a reason to tell the operator, or a config swapped during the pass,
+/// which left it unjudged.
+enum NotBack {
+    Because(&'static str),
+    Swapped,
+}
+
 /// Makes a `gone` sandbox whose own runner lists its stopped guest again `stopped` (HS-320),
 /// with the row's lock held: its files, with no network and no grants, so that nothing comes back
 /// by itself at the next resume ([`crate::db::Db::come_back`]). It takes a place among its client's
 /// kept sandboxes, and without one free it stays `gone`. The time limits give it a warning period
 /// first, as a release does; the pass's reminder tells its client it is there. `Err`: why not.
-fn give_back(app: &App, row: &Row, seen: &Seen) -> Result<(), &'static str> {
-    if let Some(why) = cannot_return(app, row, seen) {
-        return Err(why);
+fn give_back(app: &App, cfg: &Arc<Config>, row: &Row, seen: &Seen) -> Result<(), NotBack> {
+    if let Some(why) = cannot_return(cfg, row, seen) {
+        return Err(NotBack::Because(why));
     }
     let after = Row {
         status: "stopped".into(),
         snapshot_expires: row.expiry_from(crate::now_ms()),
         ..row.clone()
     };
-    let back = crate::control::under_limits_again(app, &after, |db| {
-        app.check_return_caps(db, row)?;
+    // The place it takes is judged under the database guard, by the pass's version only while it
+    // is in force there.
+    let mut swapped = false;
+    let back = crate::control::under_limits_again(app, cfg, &after, |db| {
+        if !still_in_force(app, cfg) {
+            swapped = true;
+            return Err(crate::error::BrokerError::internal());
+        }
+        App::check_return_caps(cfg, db, row)?;
         for cmd in db.come_back(row.id, after.snapshot_expires)? {
             app.command_ended(db, &cmd);
         }
         Ok::<_, crate::error::BrokerError>(())
     });
     if let Err(e) = back {
-        return Err(if e.code == "broker_quota" { "its client is at its limit of kept sandboxes; it comes back once there is room" } else { "its row could not be written; the next pass tries again" });
+        if swapped {
+            return Err(NotBack::Swapped);
+        }
+        return Err(NotBack::Because(if e.code == "broker_quota" { "its client is at its limit of kept sandboxes; it comes back once there is room" } else { "its row could not be written; the next pass tries again" }));
     }
     app.cmd_ended.notify_waiters();
     act(app, "returned");
     warn!(sandbox = %row.name, client = %row.client, runner = %seen.runner, "a sandbox's guest is on its runner again after the runner had lost it; the sandbox is stopped again, with its files, on deny-all and with no grants");
     let deny = ["deny-all".to_string()];
     // The whole network it had, every grant's: none of it comes back.
-    let whole = crate::net_grants::now(&app.cfg, row);
+    let whole = crate::net_grants::now(cfg, row);
     let (profiles, hosts) = (whole.list, whole.names);
     if profiles != deny || !hosts.is_empty() {
         let mut details = crate::profiles::change_keys(&profiles, &hosts, &deny, &[]);
@@ -1100,14 +1132,14 @@ pub(crate) const NETWORK_READ_WAIT: Duration = Duration::from_secs(10);
 /// touch; the row is decided as before). The counts are read at the start of the pass (SPEC.md,
 /// *Idle*): one that was flat at its read and rises while other reads wait is stopped all the
 /// same, as any idle rule may be.
-async fn looks(app: &Arc<App>, now: i64, running: &[Row], answered: &HashSet<String>) {
+async fn looks(app: &Arc<App>, cfg: &Arc<Config>, now: i64, running: &[Row], answered: &HashSet<String>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     // Each candidate owned: a read holds its row, the app and `answered`, nothing borrowed
     // from the list under a fresh lifetime (which the pass's `Send` check cannot see past).
     let idle: Vec<Row> = running
         .iter()
         .filter(|row| {
-            let idle_secs = eff_idle(app, row);
+            let idle_secs = eff_idle(cfg, row);
             idle_secs > 0 && now - row.last_used >= idle_secs
         })
         .cloned()
@@ -1182,10 +1214,10 @@ async fn look(app: &App, row: &Row, answered: &HashSet<String>) {
 
 /// The client's own idle stop threshold, else the sweep's. A client no longer
 /// in config gets the sweep's; `<= 0` disables idle stop for that sandbox.
-fn eff_idle(app: &App, row: &Row) -> i64 {
-    match app.cfg.clients.get(&row.client) {
-        Some(a) => a.idle_secs.unwrap_or(app.cfg.sweep.idle_secs),
-        None => app.cfg.sweep.idle_secs,
+fn eff_idle(cfg: &Config, row: &Row) -> i64 {
+    match cfg.clients.get(&row.client) {
+        Some(a) => a.idle_secs.unwrap_or(cfg.sweep.idle_secs),
+        None => cfg.sweep.idle_secs,
     }
 }
 
@@ -1195,12 +1227,12 @@ fn eff_idle(app: &App, row: &Row) -> i64 {
 /// deny-all. Measured from `net_since`, which a switch between open lists
 /// keeps, so the limit that applies is always the current list's. A client or
 /// profile no longer in config gets the sweep's.
-fn eff_open(app: &App, row: &Row) -> i64 {
-    crate::profiles::now(&app.cfg, &row.client, &row.profile, row.allow.as_deref()).limit
+fn eff_open(cfg: &Config, row: &Row) -> i64 {
+    crate::profiles::now(cfg, &row.client, &row.profile, row.allow.as_deref()).limit
 }
 
-async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
-    let s = &app.cfg.sweep;
+async fn running(app: &Arc<App>, cfg: &Arc<Config>, now: i64, answered: &HashSet<String>) {
+    let s = &cfg.sweep;
     let running = rows(app, "status = 'running'", []);
     // The sweep's memory of a session's network counts (`looks`) goes with the session.
     let sessions: HashSet<String> = running.iter().filter_map(|r| r.session_id.clone()).collect();
@@ -1210,23 +1242,29 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
     // `hold`, and is not stopped. The loop is the idle rule itself, as before HS-140, and
     // needs nothing from the reads: a row whose read did not finish or said nothing is idle
     // as it was, and stopped as before.
-    looks(app, now, &running, answered).await;
+    looks(app, cfg, now, &running, answered).await;
     for row in running {
-        let idle_secs = eff_idle(app, &row);
+        let idle_secs = eff_idle(cfg, &row);
         let idle = idle_secs > 0 && now - row.last_used >= idle_secs;
-        let warn_at = eff_open(app, &row) - s.network_warn_secs;
+        let warn_at = eff_open(cfg, &row) - s.network_warn_secs;
         if !idle && row.net_since.is_none_or(|t| now - t < warn_at) && named_due(&row, now, s.network_warn_secs).is_empty() {
             continue;
         }
         // Something may be due: once any call on it has finished, decide on
         // the row as it then stands.
+        #[cfg(feature = "test-hooks")]
+        app.sweep_hold().await;
         let Some((_held, row)) = hold(app, &row).await else {
             continue;
         };
         if row.status != "running" {
             continue;
         }
-        let idle_secs = eff_idle(app, &row);
+        // A cut writes the sandbox's network: under its lock, by the version in force there.
+        if !still_in_force(app, cfg) {
+            continue;
+        }
+        let idle_secs = eff_idle(cfg, &row);
         let idle = now - row.last_used;
         if idle_secs > 0 && idle >= idle_secs && !busy(app, &row) {
             // The notice says the row's word: `idle`, unless the runner's answer names an end of
@@ -1244,21 +1282,21 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             continue;
         }
         // A named grant whose end is near (proposal 0019): warned of when a host really closes.
-        warn_named(app, &row, now, s.network_warn_secs);
+        warn_named(app, cfg, &row, now, s.network_warn_secs);
         // Wall-clock time since the network last left deny-all, whatever the activity.
         let Some(since) = row.net_since else { continue };
         let open = now - since;
-        let limit = eff_open(app, &row);
+        let limit = eff_open(cfg, &row);
         let grants = crate::net_grants::decode(row.net_grants.as_deref());
         // The named grants that hold at `default`'s end: what is left once it is cut.
         let at_end = (since + limit) * 1000;
-        let named = !crate::net_grants::live(&app.cfg, &row.client, row.revoked, &grants, at_end).is_empty();
+        let named = !crate::net_grants::live(cfg, &row.client, row.revoked, &grants, at_end).is_empty();
         if open >= limit {
-            let before = crate::net_grants::now(&app.cfg, &row);
-            let rest = crate::net_grants::with(&app.cfg, &row, "deny-all", None, &grants, crate::now_ms());
+            let before = crate::net_grants::now(cfg, &row);
+            let rest = crate::net_grants::with(cfg, &row, "deny-all", None, &grants, crate::now_ms());
             // The proxy's list is the policy: swapped to what the named grants leave, no readback.
             // The swap goes out even when nothing closes: a list that fell back is still on the proxy.
-            let cut = crate::api::swap_network(app, &row, &rest.union, crate::api::Change::End, "the sweep's cut of the network", None, |db| db.network_closed(row.id)).await;
+            let cut = crate::api::swap_network(app, cfg, &row, &rest.union, crate::api::Change::End, "the sweep's cut of the network", None, |db| db.network_closed(row.id)).await;
             match cut {
                 Ok(()) => {
                     act(app, "cut_network");
@@ -1295,8 +1333,8 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             let mut body = json!({"type": "warning", "action": "cut_network", "sandbox": row.name,
                                   "open_min": open / 60, "in_min": (limit - open + 59) / 60});
             if named {
-                let before = crate::net_grants::with(&app.cfg, &row, &row.profile, row.allow.as_deref(), &grants, at_end);
-                let rest = crate::net_grants::with(&app.cfg, &row, "deny-all", None, &grants, at_end);
+                let before = crate::net_grants::with(cfg, &row, &row.profile, row.allow.as_deref(), &grants, at_end);
+                let rest = crate::net_grants::with(cfg, &row, "deny-all", None, &grants, at_end);
                 let hosts = crate::net_grants::closing(&before.union, &rest.union);
                 match hosts {
                     Some(h) if h.is_empty() => continue,
@@ -1307,7 +1345,7 @@ async fn running(app: &Arc<App>, now: i64, answered: &HashSet<String>) {
             // The limit this warning is given under is stored: a warning given under another
             // limit (the profile's changed, or its list's) is not this one.
             log_failed(app.db().network_warned(row.id, limit));
-            let whole = crate::net_grants::now(&app.cfg, &row);
+            let whole = crate::net_grants::now(cfg, &row);
             app.notice(&row.client, crate::profiles::with_keys(body, &whole.list, &whole.names));
         }
     }
@@ -1328,13 +1366,13 @@ fn named_due(row: &Row, now: i64, warn_secs: i64) -> Vec<String> {
 /// a host really closes: it names the hosts no other grant covers then. A grant whose hosts others
 /// cover gives none, and is looked at again each pass, so a withdrawal of the other is warned of
 /// in time. The caller holds the turn.
-fn warn_named(app: &App, row: &Row, now: i64, warn_secs: i64) {
+fn warn_named(app: &App, cfg: &Arc<Config>, row: &Row, now: i64, warn_secs: i64) {
     let due = named_due(row, now, warn_secs);
     if due.is_empty() {
         return;
     }
     let mut grants = crate::net_grants::decode(row.net_grants.as_deref());
-    let default_end = row.net_since.map(|t| (t + eff_open(app, row)) * 1000);
+    let default_end = row.net_since.map(|t| (t + eff_open(cfg, row)) * 1000);
     for name in due {
         let Some(end) = grants.get(&name).and_then(|g| g.until) else { continue };
         let mut others = grants.clone();
@@ -1344,8 +1382,8 @@ fn warn_named(app: &App, row: &Row, now: i64, warn_secs: i64) {
             Some(d) if d > end => (row.profile.as_str(), row.allow.as_deref()),
             _ => ("deny-all", None),
         };
-        let before = crate::net_grants::with(&app.cfg, row, profile, allow, &own, end - 1);
-        let rest = crate::net_grants::with(&app.cfg, row, profile, allow, &others, end);
+        let before = crate::net_grants::with(cfg, row, profile, allow, &own, end - 1);
+        let rest = crate::net_grants::with(cfg, row, profile, allow, &others, end);
         let Some(hosts) = crate::net_grants::closing(&before.union, &rest.union) else { continue };
         if hosts.is_empty() {
             continue;
@@ -1367,20 +1405,20 @@ fn warn_named(app: &App, row: &Row, now: i64, warn_secs: i64) {
 /// The client's own idle expiry, else the sweep's. A client no longer in
 /// config gets the sweep's: its rows live on in the table after a config
 /// edit, and a removed `[clients.x]` must never stop the sweep.
-pub(crate) fn eff_unused(app: &App, row: &Row) -> i64 {
-    match app.cfg.clients.get(&row.client) {
+pub(crate) fn eff_unused(cfg: &Config, row: &Row) -> i64 {
+    match cfg.clients.get(&row.client) {
         Some(a) => a
             .persistent_unused_secs
-            .unwrap_or(app.cfg.sweep.persistent_unused_secs),
-        None => app.cfg.sweep.persistent_unused_secs,
+            .unwrap_or(cfg.sweep.persistent_unused_secs),
+        None => cfg.sweep.persistent_unused_secs,
     }
 }
 
 /// Whether the client's kept workspaces may be reclaimed under disk
 /// pressure; a client no longer in config counts as evictable, the
 /// default.
-fn evictable(app: &App, client: &str) -> bool {
-    app.cfg.clients.get(client).is_none_or(|a| a.evictable)
+fn evictable(cfg: &Config, client: &str) -> bool {
+    cfg.clients.get(client).is_none_or(|a| a.evictable)
 }
 
 /// The time limits of a persistent sandbox, as configured, in unix seconds: the end of its
@@ -1388,11 +1426,11 @@ fn evictable(app: &App, client: &str) -> bool {
 /// disables idle time alone), and, while it is stopped, its kept workspace's expiry (the stop's
 /// time plus the create's `snapshot_expiry_ms`, moved at every stop). Neither for a protected
 /// sandbox: its client chose to keep it as it is.
-pub(crate) fn limits(app: &App, row: &Row) -> (Option<i64>, Option<i64>) {
+pub(crate) fn limits(cfg: &Config, row: &Row) -> (Option<i64>, Option<i64>) {
     if row.protected {
         return (None, None);
     }
-    let eff = eff_unused(app, row);
+    let eff = eff_unused(cfg, row);
     let unused = (eff > 0).then(|| row.last_used + eff);
     let snap = match (row.status.as_str(), row.snapshot_expires) {
         ("stopped", Some(ms)) if ms > 0 => Some(ms.div_euclid(1000)),
@@ -1408,9 +1446,9 @@ pub(crate) fn limits(app: &App, row: &Row) -> (Option<i64>, Option<i64>) {
 /// time a warning given now would give (`persistent_warn_secs` from now). With no warning
 /// period (`persistent_warn_secs` 0) and no warning standing, it is the end of its unused time
 /// itself. `None`: no time limit applies, so nothing ever deletes it for time.
-pub(crate) fn delete_due(app: &App, row: &Row, now: i64) -> Option<i64> {
-    let (unused, snap) = limits(app, row);
-    let warn = app.cfg.sweep.persistent_warn_secs;
+pub(crate) fn delete_due(cfg: &Config, row: &Row, now: i64) -> Option<i64> {
+    let (unused, snap) = limits(cfg, row);
+    let warn = cfg.sweep.persistent_warn_secs;
     let unused = unused.map(|end| match row.delete_warned {
         0 if warn > 0 => end.max(now.saturating_add(warn)),
         0 => end,
@@ -1424,8 +1462,8 @@ pub(crate) fn delete_due(app: &App, row: &Row, now: i64) -> Option<i64> {
 /// The time limits of the kept sandboxes, their warnings and the daily reminder. One this pass
 /// brought back (`returned`) is not deleted by it, whatever the warning period: its client has
 /// not been told that it is there.
-async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
-    let s = &app.cfg.sweep;
+async fn persistent(app: &Arc<App>, cfg: &Arc<Config>, now: i64, returned: &HashSet<i64>) {
+    let s = &cfg.sweep;
     let kept = rows(
         app,
         "persistent = 1 AND status IN ('running', 'stopped')",
@@ -1436,13 +1474,13 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
         if row.held {
             // An operator's stop holds it: no time limit deletes it, and no
             // warning of a deletion that will not come is sent.
-            let (unused_end, snap) = limits(app, &row);
+            let (unused_end, snap) = limits(cfg, &row);
             if [unused_end, snap].into_iter().flatten().min().is_some_and(|end| now >= end) {
                 info!(client = %row.client, sandbox = %row.name, "sweep: held by an operator, so past its time limit it is kept");
             }
             continue;
         }
-        let due = delete_due(app, &row, now);
+        let due = delete_due(cfg, &row, now);
         if due.is_some_and(|due| now >= due) && !returned.contains(&row.id) {
             // Only if it is still due once any call on it has finished.
             let Some((_held, row)) = hold(app, &row).await else {
@@ -1452,7 +1490,7 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
             let kept = matches!(row.status.as_str(), "running" | "stopped");
             if kept
                 && !row.held
-                && delete_due(app, &row, now).is_some_and(|due| now >= due)
+                && delete_due(cfg, &row, now).is_some_and(|due| now >= due)
                 && app.delete_row(&row, end::DELETE).await.is_ok()
             {
                 act(app, "persistent_delete");
@@ -1468,7 +1506,7 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
             if s.persistent_warn_secs > 0 && now >= due - s.persistent_warn_secs && row.delete_warned == 0 {
                 if let Some((_held, fresh)) = hold(app, &row).await {
                     let fresh_due = (matches!(fresh.status.as_str(), "running" | "stopped") && !fresh.held && fresh.delete_warned == 0)
-                        .then(|| delete_due(app, &fresh, now))
+                        .then(|| delete_due(cfg, &fresh, now))
                         .flatten();
                     if let Some(due) = fresh_due.filter(|due| now >= due - s.persistent_warn_secs) {
                         // The time the warning gives is the row's first: a warning not recorded
@@ -1493,7 +1531,7 @@ async fn persistent(app: &Arc<App>, now: i64, returned: &HashSet<i64>) {
             let body = json!({"type": "reminder", "sandbox": row.name, "status": row.status,
                               "persistent": true,
                               "unused_days": unused / 86_400, "age_days": (now - row.created) / 86_400});
-            let whole = crate::net_grants::now(&app.cfg, &row);
+            let whole = crate::net_grants::now(cfg, &row);
             let body = crate::profiles::with_keys(body, &whole.list, &whole.names);
             app.notice(&row.client, body);
         }
@@ -1518,9 +1556,9 @@ enum Candidate {
 /// runner without the guest answers as done, would give up a disk that is safe elsewhere (two
 /// runners' sockets swapped in the config). A runner that did not answer its list has none.
 /// Nor a sandbox this pass brought back (`returned`): its client has not been told yet.
-async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner::Health>, freed: &HashSet<String>, listed: &HashMap<String, Seen>, returned: &HashSet<i64>) {
+async fn reclaim_disk(app: &Arc<App>, cfg: &Arc<Config>, now: i64, healths: &HashMap<String, runner::Health>, freed: &HashSet<String>, listed: &HashMap<String, Seen>, returned: &HashSet<i64>) {
     let bytes = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    for (name, rc) in &app.cfg.runners {
+    for (name, rc) in &cfg.runners {
         let Some(h) = healths.get(name) else {
             continue;
         };
@@ -1600,7 +1638,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 // From the later of its build and its last create, in whole seconds as `now`.
                 Candidate::Env(env) => (&env.client, now - env.last_use_secs() >= rc.disk_reclaim_min_age_secs),
             };
-            if !evictable(app, client) || !fresh_enough {
+            if !evictable(cfg, client) || !fresh_enough {
                 continue;
             }
             // Relieved: stop reclaiming this runner. The triggers and the
@@ -1615,8 +1653,8 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
                 break;
             }
             let done = match candidate {
-                Candidate::Sandbox(row) => reclaim_sandbox(app, now, rc, name, *row).await,
-                Candidate::Env(env) => reclaim_env(app, now, rc, *env).await,
+                Candidate::Sandbox(row) => reclaim_sandbox(app, cfg, now, rc, name, *row).await,
+                Candidate::Env(env) => reclaim_env(app, cfg, now, rc, *env).await,
             };
             if !done {
                 continue;
@@ -1642,7 +1680,7 @@ async fn reclaim_disk(app: &Arc<App>, now: i64, healths: &HashMap<String, runner
 }
 
 /// A kept sandbox chosen under disk pressure, deleted if it still is what it was chosen as.
-async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, name: &str, row: Row) -> bool {
+async fn reclaim_sandbox(app: &Arc<App>, cfg: &Arc<Config>, now: i64, rc: &crate::config::RunnerCfg, name: &str, row: Row) -> bool {
     if row.held {
         info!(client = %row.client, sandbox = %row.name, runner = %name,
               "sweep: held by an operator, so disk pressure passes it over");
@@ -1659,7 +1697,7 @@ async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg
         || row.protected != was_protected
         || row.held
         || !row.persistent
-        || !evictable(app, &row.client)
+        || !evictable(cfg, &row.client)
         || !fresh_enough
     {
         return false;
@@ -1685,7 +1723,7 @@ async fn reclaim_sandbox(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg
 /// under its client's environments lock whole (30 s at most, else the next pass), read again,
 /// and deleted as its client's `DELETE` deletes it only if its build and its last create are
 /// those it was chosen by.
-async fn reclaim_env(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, env: Env) -> bool {
+async fn reclaim_env(app: &Arc<App>, cfg: &Arc<Config>, now: i64, rc: &crate::config::RunnerCfg, env: Env) -> bool {
     #[cfg(feature = "test-hooks")]
     app.env_reclaim_gate().await;
     let lock = app.env_lock(&env.client);
@@ -1701,7 +1739,7 @@ async fn reclaim_env(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, en
             return false;
         }
     };
-    if !evictable(app, &fresh.client) || now - fresh.last_use_secs() < rc.disk_reclaim_min_age_secs {
+    if !evictable(cfg, &fresh.client) || now - fresh.last_use_secs() < rc.disk_reclaim_min_age_secs {
         return false;
     }
     let gone = match app.db().delete_env(&fresh.client, &fresh.name, crate::now_ms()) {
@@ -1721,8 +1759,8 @@ async fn reclaim_env(app: &Arc<App>, now: i64, rc: &crate::config::RunnerCfg, en
 }
 
 /// Unacked notices older than a day: logged once each, and counted.
-fn notices(app: &App, now: i64) {
-    let cutoff = now - app.cfg.sweep.notice_stale_secs;
+fn notices(app: &App, cfg: &Arc<Config>, now: i64) {
+    let cutoff = now - cfg.sweep.notice_stale_secs;
     let db = app.db();
     let stale: Vec<(i64, String)> = db
         .conn
@@ -1737,7 +1775,7 @@ fn notices(app: &App, now: i64) {
         params![cutoff],
     );
     let m = month(now);
-    for client in app.cfg.clients.keys() {
+    for client in cfg.clients.keys() {
         let (unacked, stale): (i64, i64) = db
             .conn
             .query_row(
@@ -1761,8 +1799,8 @@ fn notices(app: &App, now: i64) {
             .map(|rs| {
                 rs.iter()
                     .filter(|r| {
-                        app.off_deny_all(r)
-                            || app.has_egress_grant(client, &r.menu_grants())
+                        App::off_deny_all(cfg, r)
+                            || App::has_egress_grant(cfg, client, &r.menu_grants())
                     })
                     .count()
             })

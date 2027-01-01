@@ -117,7 +117,8 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
             meta.sandbox = Some(s.to_string());
         }
     }
-    let req = rules::parse_env_put(app.client(client), &m)?;
+    // Check 1 by the version in force as the request arrives.
+    let req = rules::parse_env_put(app.cfg().client(client), &m)?;
 
     // Check 2, under the env lock whole, then the sandbox's turn, its row read again.
     let lock = app.env_lock(client);
@@ -126,6 +127,8 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     let not_owner = || BrokerError::not_owner("source.sandbox is not one of this client's kept sandboxes");
     let found = app.db().one("agent = ?1 AND name = ?2", params![client, req.sandbox])?.filter(kept).ok_or_else(not_owner)?;
     let turn = app.lock(found.id).await;
+    // Every check from here, and the grants it ends, by the version in force under the turn.
+    let cfg = app.cfg();
     let mut row = app.row(found.id)?;
     if !kept(&row) {
         return Err(not_owner());
@@ -154,11 +157,11 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     // here yet. One whose time is still to come would lose its limit in an environment, which
     // keeps none (HS-319): defaults that name it are refused, and with none that do it is left
     // out of what later creates are judged by, as if the sandbox had never had it.
-    if super::expire_grants(app, &row).await? {
+    if super::expire_grants(app, &cfg, &row).await? {
         row = app.row(row.id)?;
     }
     let limited = row.grant_until()?;
-    if let Some((grant, end)) = limited.iter().find(|(name, _)| names_grant(app.client(client), &req.defaults, name)) {
+    if let Some((grant, end)) = limited.iter().find(|(name, _)| names_grant(cfg.client(client), &req.defaults, name)) {
         return Err(BrokerError::refused(format!(
             "{}'s grant {grant} has a time limit ({}), and an environment would keep the grant without it: leave {grant} out of the environment's grants, or send the PUT again once the limit has passed",
             row.name,
@@ -170,12 +173,12 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
     scopes.retain(|name, _| !limited.contains_key(name));
 
     // Check 3, the defaults.
-    let (defaults, widened) = rules::plan_defaults_judged(&app.cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &menu, &scopes)?;
+    let (defaults, widened) = rules::plan_defaults_judged(&cfg, client, &req.defaults, &row.profile, row.allow.as_deref(), &menu, &scopes)?;
 
     // Check 4, the quota: a new name only.
     let replacing = app.db().env(client, name)?;
     if replacing.is_none() {
-        let (held, max) = (app.db().env_count(client)?, app.client(client).environments_max());
+        let (held, max) = (app.db().env_count(client)?, cfg.client(client).environments_max());
         // `None`: a trusted client with no count (SPEC.md, *Trusted clients*).
         if let Some(max) = max.filter(|&max| held >= max) {
             return Err(BrokerError::quota_cap(
@@ -265,7 +268,7 @@ pub(super) async fn put(ctx: &Ctx, meta: &mut Meta, name: &str, body: Body) -> R
         grant_scopes: (!scopes.is_empty()).then(|| Value::Object(scopes).to_string()),
         tainted: row.tainted,
     };
-    let logs_at = now().saturating_add(i64::try_from(app.cfg.logs.retention_secs).unwrap_or(i64::MAX));
+    let logs_at = now().saturating_add(i64::try_from(cfg.logs.retention_secs).unwrap_or(i64::MAX));
     let (made, old) = app.db().put_env(&new, row.id, logs_at, now_ms()).map_err(|e| {
         error!(error = %e, client, environment = %name, "an environment's commit failed after its seal; the guest is sealed");
         BrokerError::internal()

@@ -26,6 +26,7 @@ pub mod profiles;
 pub mod rules;
 pub mod runner;
 pub mod sweep;
+mod places;
 mod tar_entries;
 mod waiting;
 
@@ -33,6 +34,7 @@ use crate::config::{ClientCfg, Config};
 use crate::db::{CmdRow, CommandEnd, Db, Row, VISIBLE};
 use crate::audit::outcome;
 use crate::error::BrokerError;
+use crate::places::Places;
 use axum::routing::get;
 use axum::Router;
 use rusqlite::params;
@@ -127,7 +129,11 @@ pub mod stopped {
 }
 
 pub struct App {
-    pub cfg: Config,
+    /// The configuration in force, swapped whole by `put_in_force`; read through `cfg()` alone.
+    in_force: in_force::InForce,
+    /// Held by a swap from its write of `cfg` to the end of its resizing, so two swaps never
+    /// leave the places sized by the one not in force. Taken before `cfg`'s lock.
+    swapping: Mutex<()>,
     db: Mutex<Db>,
     runners: BTreeMap<String, runner::Runner>,
     secrets: rules::Secrets,
@@ -142,8 +148,12 @@ pub struct App {
     locks: Turns,
     /// One more per sandbox with an upload under way or waiting (see `upload_turn`).
     uploads: Turns,
-    /// Each client's slots for long calls (`long_call`), `long_calls_max` each.
-    long: HashMap<String, Arc<tokio::sync::Semaphore>>,
+    /// Each client's slots for long calls (`long_call`), `long_calls_max` each, resized by
+    /// `put_in_force`.
+    long: HashMap<String, Arc<Places>>,
+    /// Each client's places for an upload's body (`api::Ctx::uploads`), `upload_places` of its
+    /// `workspaces_max` each, resized by `put_in_force`.
+    upload_places: HashMap<String, Arc<Places>>,
     /// The watchers alive, per sandbox (`watch_slot`).
     watchers: Mutex<HashMap<i64, usize>>,
     /// Woken when a command's start is settled, and when its row leaves `running` (`end_command`, a stop): its watcher looks
@@ -203,6 +213,38 @@ pub struct App {
     /// the first and waits for the second before it takes the lock.
     #[cfg(feature = "test-hooks")]
     env_reclaim_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// For the tests: the next create or resume attempt, its config read, says so on the first
+    /// and waits for the second before it takes the database guard of its admission.
+    #[cfg(feature = "test-hooks")]
+    before_admission_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// For the tests: the next sweep pass to take a running sandbox's lock says so on the first
+    /// and waits for the second before it does.
+    #[cfg(feature = "test-hooks")]
+    sweep_hold_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+}
+
+/// The cell of `App::cfg`, in a module of its own so that nothing else reads it.
+mod in_force {
+    use crate::config::Config;
+    use std::sync::{Arc, RwLock};
+
+    pub(crate) struct InForce {
+        cell: RwLock<Arc<Config>>,
+    }
+
+    impl InForce {
+        pub(crate) fn new(cfg: Config) -> InForce {
+            InForce { cell: RwLock::new(Arc::new(cfg)) }
+        }
+
+        pub(crate) fn get(&self) -> Arc<Config> {
+            self.cell.read().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        pub(crate) fn set(&self, cfg: Arc<Config>) {
+            *self.cell.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+        }
+    }
 }
 
 /// Per-sandbox locks by row id, each kept only while somebody holds or waits for it.
@@ -322,16 +364,11 @@ impl App {
             .keys()
             .map(|a| (a.clone(), Notify::new()))
             .collect();
-        let long = cfg
-            .clients
-            .iter()
-            .map(|(n, a)| {
-                let sem = Arc::new(tokio::sync::Semaphore::new(a.long_calls_max));
-                (n.clone(), sem)
-            })
-            .collect();
+        let long = cfg.clients.iter().map(|(n, a)| (n.clone(), Places::new(a.long_calls_max))).collect();
+        let upload_places = cfg.clients.keys().map(|n| (n.clone(), Places::new(upload_places(cfg.upload_places_basis(n))))).collect();
         Ok(App {
-            cfg,
+            in_force: in_force::InForce::new(cfg),
+            swapping: Mutex::new(()),
             db: Mutex::new(db),
             runners,
             secrets,
@@ -351,6 +388,7 @@ impl App {
             creating: Mutex::new(HashSet::new()),
             uploads_active: Mutex::new(HashMap::new()),
             long,
+            upload_places,
             stream_linger_ms: std::sync::atomic::AtomicU64::new(api::STREAM_LINGER_MS),
             waiting: Default::default(),
             #[cfg(feature = "test-hooks")]
@@ -368,15 +406,80 @@ impl App {
             counts_seen: Default::default(),
             #[cfg(feature = "test-hooks")]
             env_reclaim_gate: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            before_admission_gate: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            sweep_hold_gate: Default::default(),
         })
+    }
+
+    /// The configuration in force now: one whole version, for one decision. A decision reads it
+    /// once and passes it (`&Config`) to whatever takes part in it, never this again, so it
+    /// never takes some numbers from one version and some from the next. A long-lived thing (a
+    /// queued call, a stream, a watcher, a timer, the sweep) reads it again for each new
+    /// decision; a request that waits (a queue, a sandbox's lock) reads it again after the wait.
+    ///
+    /// The order against a swap: a decision that writes a sandbox's network rules or grants
+    /// reads it under that sandbox's lock (`lock`), and an admission under the database guard,
+    /// where its write is ordered. So whatever a swap is followed by under the same lock (new
+    /// hosts pushed to running sandboxes) comes after every write of the old version, or before
+    /// a write that reads the new one.
+    ///
+    /// The lock here is held for the clone alone: never across an await, and no other lock is
+    /// taken under it, so it may be read with any other lock held.
+    pub fn cfg(&self) -> Arc<Config> {
+        self.in_force.get()
+    }
+
+    /// Puts a checked config in force: the swap, then what is sized from it, resized: each
+    /// client's long calls and upload places, which reach a smaller size as the calls holding
+    /// places end, and the refusal series of a client that has grants now. The grant timer and
+    /// each queue's head are woken; the sweep's next pass and every call after this read the new
+    /// version. Whether the change is
+    /// one a running broker may take (a restart-only key) is the caller's to judge: the runners,
+    /// the listeners, `secret_patterns_extra` and the sweep's interval stay as `start` made them
+    /// whatever `new` says. `new` must have every client the broker started with, and no other:
+    /// a listener's calls look their client up in the config in force.
+    // Reached by the tests' hook alone until the reload calls it.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    pub(crate) fn put_in_force(&self, new: Config) {
+        let new = Arc::new(new);
+        let _turn = self.swapping.lock().unwrap_or_else(|e| e.into_inner());
+        self.in_force.set(Arc::clone(&new));
+        for (name, a) in &new.clients {
+            if let Some(p) = self.long.get(name) {
+                p.resize(a.long_calls_max);
+            }
+            if let Some(p) = self.upload_places.get(name) {
+                p.resize(upload_places(new.upload_places_basis(name)));
+            }
+            if a.has_caps() {
+                for word in audit::CAP_WORDS {
+                    self.metrics.add("hostside_cap_refusals_total", &[("client", name.as_str()), ("word", word)], 0);
+                }
+            }
+        }
+        // The grant timer looks again now, by the new version: a named grant's end can follow
+        // from the config, and its next pass could be a minute away. Each queue's head tries
+        // again by it: a higher limit may have made room.
+        self.grant_due.notify_one();
+        self.waiting.wake_heads();
+    }
+
+    /// For the tests: `put_in_force`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn put_in_force_for_tests(&self, new: Config) {
+        self.put_in_force(new);
+    }
+
+    /// A client's places for an upload's body.
+    pub(crate) fn upload_places_of(&self, client: &str) -> Arc<Places> {
+        Arc::clone(&self.upload_places[client])
     }
 
     pub(crate) fn db(&self) -> MutexGuard<'_, Db> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn client(&self, name: &str) -> &ClientCfg {
-        &self.cfg.clients[name]
     }
 
     /// Every runner, by name.
@@ -384,9 +487,10 @@ impl App {
         &self.runners
     }
 
-    /// The runner this client's sandboxes run on (the client's setting).
+    /// The runner this client's sandboxes run on (the client's setting, which needs a restart
+    /// to change: any version of the config gives the same).
     pub(crate) fn runner(&self, client: &str) -> &runner::Runner {
-        &self.runners[self.cfg.runner(client)]
+        &self.runners[self.cfg().runner(client)]
     }
 
     /// Wake the queues whose room a stopped/gone/failed sandbox might free.
@@ -399,11 +503,12 @@ impl App {
     pub(crate) fn room_freed_by(&self, client: &str, runner: Option<&str>, by: Option<u64>) {
         // A row of a client the config no longer has frees room nobody can queue on by name;
         // the heads' slow re-check finds what it freed on a runner.
-        if self.cfg.clients.contains_key(client) {
-            let budget = self.cfg.budget_name(client);
+        let cfg = self.cfg();
+        if cfg.clients.contains_key(client) {
+            let budget = cfg.budget_name(client);
             self.waiting.wake_head(&waiting::WaitFor::Running(budget.to_string()), by);
         }
-        if let Some(runner) = runner.or_else(|| self.cfg.clients.contains_key(client).then(|| self.cfg.runner(client))) {
+        if let Some(runner) = runner.or_else(|| cfg.clients.contains_key(client).then(|| cfg.runner(client))) {
             self.waiting.wake_head(&waiting::WaitFor::Capacity(runner.to_string()), by);
         }
     }
@@ -578,6 +683,45 @@ impl App {
         }
     }
 
+    /// For the tests: see `before_admission_gate`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn gate_before_admission(&self, reached: Arc<Notify>, release: Arc<Notify>) {
+        *self.before_admission_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((reached, release));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn before_admission(&self) {
+        let gate = self.before_admission_gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((reached, release)) = gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+    }
+
+    /// For the tests: see `sweep_hold_gate`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn gate_sweep_hold(&self, reached: Arc<Notify>, release: Arc<Notify>) {
+        *self.sweep_hold_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some((reached, release));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn sweep_hold(&self) {
+        let gate = self.sweep_hold_gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((reached, release)) = gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+    }
+
+    /// For the tests: a sandbox's turn (`lock`), held by the test until it drops it.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn turn_for_tests(&self, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock(id).await
+    }
+
     /// For the tests: the next environment `PUT`'s commit fails, and rolls back whole.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -669,13 +813,13 @@ impl App {
     }
 
     /// The operator's `guest_cache_keep_mib` for this client; None when it is not set.
-    pub(crate) fn cache_keep_of(&self, client: &str) -> Option<u32> {
-        self.cfg.clients.get(client).and_then(|c| c.guest_cache_keep_mib)
+    pub(crate) fn cache_keep_of(cfg: &Config, client: &str) -> Option<u32> {
+        cfg.clients.get(client).and_then(|c| c.guest_cache_keep_mib)
     }
 
     /// Whether the operator set `share_base_image` for this client.
-    pub(crate) fn asks_shared_image(&self, client: &str) -> bool {
-        self.cfg.clients.get(client).is_some_and(|c| c.share_base_image)
+    pub(crate) fn asks_shared_image(cfg: &Config, client: &str) -> bool {
+        cfg.clients.get(client).is_some_and(|c| c.share_base_image)
     }
 
     /// Whether the operator asked that a client's sessions keep their connection records
@@ -683,15 +827,15 @@ impl App {
     /// it (`audit_asked`), and a session asked the setting that ran without it (a runner from
     /// before, which is never sent the field) is recorded off and lost, never a complete
     /// empty record.
-    pub(crate) fn asks_connections(&self, client: &str) -> bool {
-        self.cfg.clients.get(client).is_some_and(|c| c.audit_connections)
+    pub(crate) fn asks_connections(cfg: &Config, client: &str) -> bool {
+        cfg.clients.get(client).is_some_and(|c| c.audit_connections)
     }
 
     /// Whether a boot of this client's, on this runner, is *sent* the setting (HS-111): asked
     /// ([`asks_connections`]), and the runner's health having said it keeps records (a runner
     /// from before is never sent a field it would refuse).
-    pub(crate) fn audits_connections(&self, client: &str, runner: &str) -> bool {
-        self.asks_connections(client) && self.runner_audit(runner)
+    pub(crate) fn audits_connections(&self, cfg: &Config, client: &str, runner: &str) -> bool {
+        Self::asks_connections(cfg, client) && self.runner_audit(runner)
     }
 
     /// The sweep's last look at a session's network counts (HS-140): `total` is kept as the
@@ -754,7 +898,7 @@ impl App {
     pub(crate) async fn delete_environment(&self, client: &str, name: &str) -> Result<(db::Env, std::time::Duration), BrokerError> {
         let lock = self.env_lock(client);
         let _whole = lock.write_owned().await;
-        if !self.cfg.clients.contains_key(client) {
+        if !self.cfg().clients.contains_key(client) {
             return Err(BrokerError::not_found("environment"));
         }
         let env = self.db().env(client, name)?.ok_or_else(|| BrokerError::not_found("environment"))?;
@@ -781,9 +925,10 @@ impl App {
     pub(crate) fn long_call(
         &self,
         client: &str,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, BrokerError> {
-        self.long[client].clone().try_acquire_owned().map_err(|_| {
-            let max = self.client(client).long_calls_max;
+    ) -> Result<places::Place, BrokerError> {
+        // The size the places were full at, not the config's: the two are of one version but
+        // for the moment of a swap, and the refusal says the number it was judged by.
+        self.long[client].try_take().map_err(|max| {
             BrokerError::quota_cap(
                 format!(
                     "{client} is at its long_calls_max ({max}): that many calls are already held \
@@ -798,11 +943,8 @@ impl App {
 
     /// The open long calls, per client, as a gauge; set when /metrics is read.
     fn note_long_calls(&self) {
-        for (client, sem) in &self.long {
-            let open = self
-                .client(client)
-                .long_calls_max
-                .saturating_sub(sem.available_permits());
+        for (client, places) in &self.long {
+            let open = places.held();
             self.metrics.set(
                 "hostside_long_calls",
                 &[("client", client.as_str())],
@@ -1018,8 +1160,8 @@ impl App {
     }
 
     /// Rows of the audit past `audit.retention_days` from `now` (unix s), gone.
-    pub(crate) fn prune_audit(&self, now: i64) {
-        let days = i64::from(self.cfg.audit.retention_days);
+    pub(crate) fn prune_audit(&self, cfg: &Config, now: i64) {
+        let days = i64::from(cfg.audit.retention_days);
         let before = now.saturating_mul(1000).saturating_sub(days.saturating_mul(86_400_000));
         match self.db().audit_prune(before) {
             Ok(0) => {}
@@ -1064,6 +1206,7 @@ impl App {
     /// The host's room is the runner's to refuse (`limit`, `cap: capacity`).
     pub(crate) fn check_caps(
         &self,
+        cfg: &Config,
         db: &Db,
         client: &str,
         new_persistent: bool,
@@ -1071,9 +1214,9 @@ impl App {
     ) -> Result<(), BrokerError> {
         use error::{cap, scope};
         self.check_drain(db)?;
-        let running_waiting = self.check_running(db, client, arrival)?;
+        let running_waiting = self.check_running(cfg, db, client, arrival)?;
         // `None`: a trusted client with no count (SPEC.md, *Trusted clients*).
-        if let Some(max) = self.client(client).max_persistent().filter(|_| new_persistent) {
+        if let Some(max) = cfg.client(client).max_persistent().filter(|_| new_persistent) {
             if db.persistent_count(client)? >= max {
                 return Err(BrokerError::quota_cap(
                     format!("{client} has reached its {max} persistent sandboxes"),
@@ -1082,7 +1225,7 @@ impl App {
                 ));
             }
         }
-        if let Some(max) = self.cfg.workspaces_cap(client) {
+        if let Some(max) = cfg.workspaces_cap(client) {
             let kept = db.workspaces(client)?;
             if kept >= max {
                 return Err(BrokerError::quota_cap(
@@ -1092,15 +1235,15 @@ impl App {
                 ));
             }
         }
-        self.check_queues(running_waiting, self.cfg.runner(client), arrival)
+        self.check_queues(running_waiting, cfg.runner(client), arrival)
     }
 
     /// Whether `client` may protect one more sandbox: its `protected_max`.
-    pub(crate) fn check_protect_cap(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_protect_cap(cfg: &Config, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
         // A client that may not keep sandboxes has none to protect: its limit is 0, as
         // `/v1/status` says (null), so a sandbox cannot be protected that it could not unprotect.
-        let a = self.client(client);
+        let a = cfg.client(client);
         // `None`: a trusted client that may keep sandboxes, with no count.
         let max = if a.persistent_allowed { a.protected_max() } else { Some(0) };
         let n = db.protected_count(client)?;
@@ -1121,10 +1264,10 @@ impl App {
 
     /// Whether an unprotected sandbox of `client` fits among its kept ones: a protected one is
     /// not counted against `max_persistent`, so unprotecting is a keep and is held to it.
-    pub(crate) fn check_unprotect_cap(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_unprotect_cap(cfg: &Config, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
         // `None`: no count (a trusted client that may keep sandboxes).
-        let Some(max) = self.client(client).max_persistent() else { return Ok(()) };
+        let Some(max) = cfg.client(client).max_persistent() else { return Ok(()) };
         if db.persistent_count(client)? >= max {
             let msg = if max == 0 {
                 format!("{client} may keep no sandboxes (max_persistent is 0); only the operator's `hostsided control unprotect` lifts this protection")
@@ -1142,13 +1285,13 @@ impl App {
 
     /// Whether a `gone` sandbox whose guest is there again fits among its client's (HS-320): the
     /// kept ones, or the protected ones for one that is, and those holding a disk.
-    pub(crate) fn check_return_caps(&self, db: &Db, row: &Row) -> Result<(), BrokerError> {
+    pub(crate) fn check_return_caps(cfg: &Config, db: &Db, row: &Row) -> Result<(), BrokerError> {
         if row.protected {
-            self.check_protect_cap(db, &row.client)?;
+            Self::check_protect_cap(cfg, db, &row.client)?;
         } else {
-            self.check_unprotect_cap(db, &row.client)?;
+            Self::check_unprotect_cap(cfg, db, &row.client)?;
         }
-        match self.cfg.workspaces_cap(&row.client) {
+        match cfg.workspaces_cap(&row.client) {
             Some(max) if db.workspaces(&row.client)? >= max => {
                 Err(BrokerError::quota_cap(format!("{} is at its workspaces_max ({max})", row.client), error::cap::WORKSPACES, Some(error::scope::CLIENT)))
             }
@@ -1158,21 +1301,21 @@ impl App {
 
     /// Caps for a resume: the running count and the CPU budgets (a resume
     /// adds no workspace).
-    pub(crate) fn check_resume_caps(&self, db: &Db, client: &str, runner: &str, arrival: u64) -> Result<(), BrokerError> {
+    pub(crate) fn check_resume_caps(&self, cfg: &Config, db: &Db, client: &str, runner: &str, arrival: u64) -> Result<(), BrokerError> {
         self.check_drain(db)?;
-        let running_waiting = self.check_running(db, client, arrival)?;
+        let running_waiting = self.check_running(cfg, db, client, arrival)?;
         self.check_queues(running_waiting, runner, arrival)
     }
 
     /// The part of a create's and a resume's caps judged first: the budget's running count and
     /// its CPU. The answer is whether a call that came before this one waits for a running place,
     /// for [`check_queues`](Self::check_queues): a cap the call is over is told before that.
-    fn check_running(&self, db: &Db, client: &str, arrival: u64) -> Result<bool, BrokerError> {
+    fn check_running(&self, cfg: &Config, db: &Db, client: &str, arrival: u64) -> Result<bool, BrokerError> {
         use error::{cap, scope};
-        let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
+        let (b, name) = (cfg.budget(client), cfg.budget_name(client));
         let running_waiting = b.max_running.is_some()
             && self.queue_blocks(waiting::WaitFor::Running(name.to_string()), arrival);
-        let (running, _) = db.active(Some(&self.cfg.budget_clients(client)))?;
+        let (running, _) = db.active(Some(&cfg.budget_clients(client)))?;
         if let Some(max) = b.max_running.filter(|m| running >= *m) {
             if running_waiting {
                 return Err(self.waiting_room_error(cap::RUNNING));
@@ -1183,7 +1326,7 @@ impl App {
                 Some(scope::GROUP),
             ));
         }
-        self.check_cpu(db, client)?;
+        Self::check_cpu(cfg, db, client)?;
         Ok(running_waiting)
     }
 
@@ -1201,10 +1344,10 @@ impl App {
 
     /// The cap group's active-CPU caps, against the ledger: ended sessions, and running ones up to
     /// the sweep's last charge.
-    pub(crate) fn check_cpu(&self, db: &Db, client: &str) -> Result<(), BrokerError> {
+    pub(crate) fn check_cpu(cfg: &Config, db: &Db, client: &str) -> Result<(), BrokerError> {
         use error::{cap, scope};
-        let (b, name) = (self.cfg.budget(client), self.cfg.budget_name(client));
-        let members = self.cfg.budget_clients(client);
+        let (b, name) = (cfg.budget(client), cfg.budget_name(client));
+        let members = cfg.budget_clients(client);
         let t = now();
         for (c, period, key, word) in [
             (b.cpu_ms_month, "month", month(t), cap::CPU_MONTH),
@@ -1227,16 +1370,16 @@ impl App {
     /// does; so does a list that now counts as deny-all (a profile since removed
     /// from config, one that now stands alone): its running proxy keeps the
     /// names it was given until a call hands it others.
-    pub(crate) fn off_deny_all(&self, row: &Row) -> bool {
-        crate::net_grants::now(&self.cfg, row).off_deny_all()
+    pub(crate) fn off_deny_all(cfg: &Config, row: &Row) -> bool {
+        crate::net_grants::now(cfg, row).off_deny_all()
     }
 
-    pub(crate) fn client_has_caps(&self, client: &str) -> bool {
-        self.cfg.clients.get(client).is_some_and(ClientCfg::has_caps)
+    pub(crate) fn client_has_caps(cfg: &Config, client: &str) -> bool {
+        cfg.clients.get(client).is_some_and(ClientCfg::has_caps)
     }
 
-    pub(crate) fn has_egress_grant(&self, client: &str, active: &[String]) -> bool {
-        self.cfg
+    pub(crate) fn has_egress_grant(cfg: &Config, client: &str, active: &[String]) -> bool {
+        cfg
             .clients
             .get(client)
             .is_some_and(|a| a.has_egress_grant(active))
@@ -1843,7 +1986,7 @@ impl App {
     /// The row's `logs_until` (unix s): the one it has, else now plus `[logs] retention_secs`,
     /// written once. `None` only when the table cannot be read or written (logged).
     pub(crate) fn logs_until(&self, id: i64) -> Option<i64> {
-        let at = now().saturating_add(i64::try_from(self.cfg.logs.retention_secs).unwrap_or(i64::MAX));
+        let at = now().saturating_add(i64::try_from(self.cfg().logs.retention_secs).unwrap_or(i64::MAX));
         match self.db().logs_until(id, at) {
             Ok(until) => until,
             Err(e) => {
@@ -1882,7 +2025,7 @@ impl App {
     pub(crate) fn spawn_after_stop(self: &Arc<Self>, row: Row) {
         let app = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(app.cfg.sweep.delete_delay_ms)).await;
+            tokio::time::sleep(Duration::from_millis(app.cfg().sweep.delete_delay_ms)).await;
             app.after_stop(&row).await;
         });
     }
@@ -2742,6 +2885,10 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     let db =
         Db::open(&cfg.db_path).map_err(|e| format!("opening {}: {e}", cfg.db_path.display()))?;
     let app = Arc::new(App::new(cfg, db)?);
+    // The start's own version: the listeners, the sockets, the sweep's interval and the series
+    // below are made from it once, and need a restart to change (but the cap refusals' series,
+    // which `put_in_force` adds for a client that has grants since).
+    let cfg = app.cfg();
     app.metrics.add("hostside_orphans_total", &[], 0);
     app.metrics.add("hostside_usage_lost_total", &[], 0);
     app.metrics.set("hostside_foreign_sandboxes", &[], 0);
@@ -2749,13 +2896,13 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     for reason in end::ALL {
         app.metrics.add("hostside_guest_ends_total", &[("reason", reason)], 0);
     }
-    if app.cfg.sweep.interval_secs > 0 {
+    if cfg.sweep.interval_secs > 0 {
         // 0 until the first pass ends: a rule on its age fires for a sweep
         // that never finished one, too.
         app.metrics.set("hostside_sweep_last_end_timestamp_seconds", &[], 0);
         app.metrics.histogram("hostside_sweep_seconds", &[], &SWEEP_BUCKETS);
     }
-    for (client, cfg) in &app.cfg.clients {
+    for (client, c) in &cfg.clients {
         let a = client.as_str();
         for code in error::CODES {
             app.metrics.add("hostside_refusals_total", &[("client", a), ("code", code)], 0);
@@ -2767,7 +2914,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         for word in audit::PROXY_WORDS {
             app.metrics.add("hostside_proxy_refusals_total", &[("client", a), ("word", word)], 0);
         }
-        if cfg.has_caps() {
+        if c.has_caps() {
             for word in audit::CAP_WORDS {
                 app.metrics.add("hostside_cap_refusals_total", &[("client", a), ("word", word)], 0);
             }
@@ -2775,7 +2922,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         app.metrics.histogram("hostside_create_seconds", &[("client", a)], &CREATE_BUCKETS);
     }
 
-    if app.cfg.control.is_none() {
+    if cfg.control.is_none() {
         let held: i64 = app
             .db()
             .conn
@@ -2790,7 +2937,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     // `[control]` nothing can end it sooner, which is said.
     let drain = app.db().drain_on(now()).cloned();
     if let Some(d) = drain {
-        if app.cfg.control.is_none() {
+        if cfg.control.is_none() {
             warn!(until = %rfc3339(d.until), reason = ?d.reason, "a drain is on and config has no [control]: nothing new boots until it ends by itself, and nothing can end it sooner");
         } else {
             info!(until = %rfc3339(d.until), reason = ?d.reason, "a drain is on: nothing new boots until it ends");
@@ -2808,21 +2955,21 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     // second client's socket has already taken calls from the first, and does so again at each
     // restart.
     let mut clients = Vec::new();
-    for (name, a) in &app.cfg.clients {
+    for (name, a) in &cfg.clients {
         let path = &a.listen.path;
         let uid = a.listen.uid.resolve().map_err(|e| format!("client {name}: {e}"))?;
         let inner = client_socket(name, path).map_err(|e| format!("client {name}: {}: {e}", path.display()))?;
         clients.push((path, PeerChecked { inner, uid, client: name.clone() }));
     }
     let mut control_socket = None;
-    if let Some(c) = &app.cfg.control {
+    if let Some(c) = &cfg.control {
         let path = &c.listen.path;
         let uid = c.listen.uid.resolve().map_err(|e| format!("control: {e}"))?;
         let inner = bind_socket(path).map_err(|e| format!("control: {}: {e}", path.display()))?;
         control_socket = Some((path, PeerChecked { inner, uid, client: "control".into() }));
     }
     let mut metrics = None;
-    if let Some(addr) = app.cfg.metrics_listen {
+    if let Some(addr) = cfg.metrics_listen {
         let l = TcpListener::bind(addr)
             .await
             .map_err(|e| format!("metrics {addr}: {e}"))?;
@@ -2835,10 +2982,10 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         let ctx = api::Ctx {
             app: app.clone(),
             client: name.as_str().into(),
-            uploads: Arc::new(tokio::sync::Semaphore::new(upload_places(app.cfg.upload_places_basis(&name)))),
+            uploads: app.upload_places_of(&name),
         };
         let router = Router::new().fallback(api::handle).with_state(ctx);
-        info!(client = %name, socket = %path.display(), uid = listener.uid, runner = %app.cfg.runner(&name), "listening (unix)");
+        info!(client = %name, socket = %path.display(), uid = listener.uid, runner = %cfg.runner(&name), "listening (unix)");
         tokio::spawn(serve(listener, router));
     }
 
@@ -2849,7 +2996,7 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
     // check in a handler (H-10).
     if let Some((path, listener)) = control_socket {
         let uid = listener.uid;
-        let (_, sharing) = app.cfg.clients_on_control_uid();
+        let (_, sharing) = cfg.clients_on_control_uid();
         if !sharing.is_empty() {
             // Only with `share_client_uid` (the check at the top of `start`
             // refuses it otherwise): a single-UID machine's tests and
@@ -2886,12 +3033,15 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
 
     app.rearm().await;
     // The audit's retention holds from the start, a sweep that is off too.
-    app.prune_audit(now());
+    app.prune_audit(&app.cfg(), now());
 
-    if app.cfg.sweep.interval_secs > 0 {
+    // `interval_secs` needs a restart: the loop keeps the start's. Each pass reads the config
+    // in force for itself (`sweep::timed`).
+    if cfg.sweep.interval_secs > 0 {
         let a = app.clone();
+        let interval = Duration::from_secs(cfg.sweep.interval_secs);
         tokio::spawn(async move {
-            let mut every = tokio::time::interval(Duration::from_secs(a.cfg.sweep.interval_secs));
+            let mut every = tokio::time::interval(interval);
             every.tick().await; // the first tick is immediate: sweep at start
             loop {
                 // A pass in a task of its own: one that panics costs that pass, not the sweep.

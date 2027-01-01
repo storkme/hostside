@@ -196,6 +196,17 @@ impl Queues {
         }
     }
 
+    /// Wakes the head of every queue, both kinds: a new config is in force (`App::put_in_force`),
+    /// and each head's next attempt is judged by it, its room perhaps larger.
+    pub(crate) fn wake_heads(&self) {
+        let s = self.state();
+        for q in s.running.values().chain(s.capacity.values()) {
+            if let Some(entry) = first(q) {
+                entry.wake.notify_one();
+            }
+        }
+    }
+
     pub(crate) fn leave(&self, key: &WaitFor, arrival: u64) {
         let mut s = self.state();
         let queues = Self::queues(&mut s, key);

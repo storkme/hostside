@@ -87,6 +87,12 @@ pub struct CreateBody {
     /// cannot (its health's `guest_cache_keep` false).
     #[serde(default)]
     pub guest_cache_keep_mib: Option<u32>,
+    /// The guest is the first its host's OOM killer takes: its Firecracker at `oom_score_adj`
+    /// 1000, where every other guest and every side process is at 0. False (or absent): the
+    /// guest boots as ever. A runner that cannot (its health's `killed_first` false) refuses
+    /// `true`.
+    #[serde(default)]
+    pub killed_first: bool,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +149,12 @@ pub struct StartBody {
     /// cannot (its health's `guest_cache_keep` false).
     #[serde(default)]
     pub guest_cache_keep_mib: Option<u32>,
+    /// The guest is the first its host's OOM killer takes: its Firecracker at `oom_score_adj`
+    /// 1000, where every other guest and every side process is at 0. False (or absent): the
+    /// guest boots as ever. A runner that cannot (its health's `killed_first` false) refuses
+    /// `true`.
+    #[serde(default)]
+    pub killed_first: bool,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +379,7 @@ async fn create(State(rt): State<Shared>, body: Result<Json<CreateBody>, axum::e
         own: own_part(b.own)?,
         share_base_image: b.share_base_image,
         guest_cache_keep_mib: b.guest_cache_keep_mib,
+        killed_first: b.killed_first,
     };
     to_its_end(async move { created(rt.create(req).await?) }).await
 }
@@ -388,6 +401,7 @@ async fn start(State(rt): State<Shared>, Path(id): Path<String>, body: JR<StartB
         own: own_part(b.own)?,
         share_base_image: b.share_base_image,
         guest_cache_keep_mib: b.guest_cache_keep_mib,
+        killed_first: b.killed_first,
     };
     to_its_end(async move { ok(rt.start(&id, req).await?) }).await
 }

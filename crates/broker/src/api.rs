@@ -2017,6 +2017,7 @@ mod tests {
             base: None,
             stopped_reason: None,
             net_grants: None,
+            killed_first: false,
         }
     }
 

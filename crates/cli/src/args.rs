@@ -316,6 +316,18 @@ pub struct CreateOpts {
     )]
     wait_ms: Option<u64>,
 
+    #[arg(
+        long = "killed-first",
+        help = "the first sandbox to go when the host runs out of memory",
+        long_help = "Sends \"killed_first\": true: when the guests' shared memory or the \
+                     host's runs out, the host kills this sandbox before any that is not so \
+                     marked, at every boot of it. What its disk did not hold yet is lost, and \
+                     it ends out_of_memory. A sandbox past its own memory limit is killed \
+                     either way. Left out, your client's setting decides; an operator may set \
+                     it for every sandbox of your client, and then this flag changes nothing."
+    )]
+    killed_first: bool,
+
     #[command(flatten)]
     grants: GrantArgs,
 }
@@ -2100,6 +2112,7 @@ pub struct ImportOpts {
     pub disk_mib: Option<u64>,
     pub timeout_ms: Option<SessionTimeout>,
     pub wait_ms: Option<u64>,
+    pub killed_first: bool,
     pub grants: Option<GrantSel>,
     pub for_ms: Option<u64>,
 }
@@ -2107,7 +2120,7 @@ pub struct ImportOpts {
 impl ImportArgs {
     fn into_import(self) -> ImportOpts {
         let ImportArgs { file, create } = self;
-        let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants } = create;
+        let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, killed_first, grants } = create;
         let for_ms = grants.for_ms;
         ImportOpts {
             file,
@@ -2119,6 +2132,7 @@ impl ImportArgs {
             disk_mib,
             timeout_ms,
             wait_ms,
+            killed_first,
             grants: grants.select(),
             for_ms,
         }
@@ -2154,6 +2168,8 @@ pub struct New {
     pub disk_mib: Option<u64>,
     pub timeout_ms: Option<SessionTimeout>,
     pub wait_ms: Option<u64>,
+    /// `--killed-first`: sent as `"killed_first": true`; left out otherwise.
+    pub killed_first: bool,
     pub grants: Option<GrantSel>,
     /// `--for`: the limit of each `--grant` name.
     pub for_ms: Option<u64>,
@@ -2806,7 +2822,7 @@ impl NewOpts {
     /// that wins it is a usage error, as it was.
     fn into_new(self, m: &ArgMatches, root: &mut Command) -> Result<New, clap::Error> {
         let NewOpts { name, own, task, create, no_keep, env, git, rev, depth, from, environment } = self;
-        let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants } = create;
+        let CreateOpts { profiles, allow, keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, killed_first, grants } = create;
         let for_ms = grants.for_ms;
         // The source that came last wins: the last place each of the three was given.
         let last = |id: &str| m.indices_of(id).and_then(|mut i| i.next_back());
@@ -2822,7 +2838,7 @@ impl NewOpts {
             Some("environment") => environment.map(Source::Environment),
             _ => None,
         };
-        Ok(New { name, own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, grants: grants.select(), for_ms, env, source })
+        Ok(New { name, own, task, profiles, allow, keep: keep_of(keep), no_keep, vcpus, mem_mib, disk_mib, timeout_ms, wait_ms, killed_first, grants: grants.select(), for_ms, env, source })
     }
 }
 
@@ -3351,7 +3367,7 @@ mod tests {
             }
             assert!(err(&format!("{verb} --name No")).contains("chosen sandbox name"));
         }
-        let c = cmd("new --task t --profile deps-npm --vcpus 2 --mem 1G --disk 4096 --timeout 30m --grant-set work --env CI=1 --git https://example.com/r --rev main --depth 1");
+        let c = cmd("new --task t --profile deps-npm --vcpus 2 --mem 1G --disk 4096 --timeout 30m --killed-first --grant-set work --env CI=1 --git https://example.com/r --rev main --depth 1");
         assert_eq!(
             c,
             Cmd::New(New {
@@ -3367,6 +3383,7 @@ mod tests {
                 disk_mib: Some(4096),
                 timeout_ms: Some(SessionTimeout::Ms(1_800_000)),
                 wait_ms: None,
+                killed_first: true,
                 grants: Some(GrantSel::Set("work".into())),
                 for_ms: None,
                 env: vec![("CI".into(), "1".into())],
@@ -3938,7 +3955,7 @@ mod tests {
         assert_eq!(p("export bad/name out.hsb").unwrap_err().exit_code(), 2);
 
         assert_eq!(
-            cmd("import dev.hsb --profile deps-npm --allow api.example.com --grant gh.read --for 5m --vcpus 2 --mem 1G --disk 8G --timeout 30m --keep 2d --wait 10m"),
+            cmd("import dev.hsb --profile deps-npm --allow api.example.com --grant gh.read --for 5m --vcpus 2 --mem 1G --disk 8G --timeout 30m --keep 2d --wait 10m --killed-first"),
             Cmd::Import(ImportOpts {
                 file: PathBuf::from("dev.hsb"),
                 profiles: vec!["deps-npm".into()],
@@ -3949,6 +3966,7 @@ mod tests {
                 disk_mib: Some(8192),
                 timeout_ms: Some(SessionTimeout::Ms(1_800_000)),
                 wait_ms: Some(600_000),
+                killed_first: true,
                 grants: Some(GrantSel::Grants(vec!["gh.read".into()])),
                 for_ms: Some(300_000),
             })

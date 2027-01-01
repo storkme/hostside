@@ -162,7 +162,7 @@ and cuts no open call</strong>: a shell, an upload, a command's output and a cre
 waiting for room go on. Read the "next sweep" line before you walk away: a
 shorter <code>idle_secs</code> or <code>persistent_unused_secs</code> can stop or delete sandboxes
 at the next pass.</p>
-<div class="table-wrap" tabindex="0"><table><thead><tr><th>you change</th><th>a sandbox that exists already</th></tr></thead><tbody><tr><td>a profile's <code>open_secs</code>, or <code>network_open_secs</code></td><td>goes by the new time from the next sweep. A shorter one can close its network then</td></tr><tr><td><code>idle_secs</code>, <code>persistent_unused_secs</code>, <code>evictable</code></td><td>goes by the new value from the next sweep. A shorter time can stop or delete it then</td></tr><tr><td>a profile's hosts, or a client's profiles</td><td>with named network grants: gets the new hosts at once. Without: keeps its hosts until its next change of network, its resume, or the end of its window</td></tr><tr><td>a client's <code>grants</code></td><td>keeps those it holds until its next change of grants, one's timed end, or its resume</td></tr><tr><td><code>timeout_max_ms</code>, <code>extend_max_ms</code></td><td>keeps the end it has. Its next extend, resume and command go by the new limit</td></tr><tr><td>a budget, or <code>[limits]</code></td><td>is not ended or slowed. Its next call goes by the new numbers</td></tr></tbody></table></div>
+<div class="table-wrap" tabindex="0"><table><thead><tr><th>you change</th><th>a sandbox that exists already</th></tr></thead><tbody><tr><td>a profile's <code>open_secs</code>, or <code>network_open_secs</code></td><td>goes by the new time from the next sweep. A shorter one can close its network then</td></tr><tr><td><code>idle_secs</code>, <code>persistent_unused_secs</code>, <code>evictable</code></td><td>goes by the new value from the next sweep. A shorter time can stop or delete it then</td></tr><tr><td>a profile's hosts, or a client's profiles</td><td>with named network grants: gets the new hosts at once. Without: keeps its hosts until its next change of network, its resume, or the end of its window</td></tr><tr><td>a client's <code>grants</code></td><td>keeps those it holds until its next change of grants, one's timed end, or its resume</td></tr><tr><td><code>timeout_max_ms</code>, <code>extend_max_ms</code></td><td>keeps the end it has. Its next extend, resume and command go by the new limit</td></tr><tr><td>a budget, or <code>[limits]</code></td><td>is not ended or slowed. Its next call goes by the new numbers</td></tr><tr><td>a client's <code>killed_first</code></td><td>keeps the level it booted with. Its next boot (a create, a resume) goes by the new value, or by its create's own ask</td></tr></tbody></table></div>
 <p>Taking a host out of a profile does not close it on a sandbox without named
 grants: <code>hostsided control revoke</code> does, but it closes the sandbox's whole
 network and takes all its grants, for good.</p>
@@ -208,6 +208,23 @@ Deploy this version's broker, runner and proxy together before enabling it
 (an older part is never sent the field; a session an older proxy ran is
 recorded off and lost). Read individual rows with <code>hostsided audit --kind connection</code>; the session row flags loss and capping. Rows share audit
 retention and can be lost on failure; <a href="spec.html#connection-audit-hs-111">SPEC.md</a> defines fields and limitations.</p>
+<h2 id="first-to-go-when-memory-runs-out-hs-360">First to go when memory runs out (HS-360)</h2>
+<p>A client whose sandboxes may go first, a batch job's beside a person's:</p>
+<pre tabindex="0"><code class="language-toml"><span class="hl-section">[clients.batch]</span>
+<span class="hl-key">killed_first</span> <span class="hl-punct">=</span> <span class="hl-keyword">true</span>
+</code></pre>
+<p>When the host's memory, or the runner unit's <code>MemoryMax</code>, runs out, the
+kernel ends that client's guests before any other process (their
+Firecracker runs at <code>oom_score_adj</code> 1000; everything else the runner starts
+at 0). Their <code>stopped</code> notice says <code>out_of_memory</code>, as any such end does; the
+level is shown nowhere else. A create of any client may ask the same for
+itself, <code>"killed_first": true</code> (<code>hostside new --killed-first</code>); a create of
+this client cannot ask to be spared (<code>false</code> is refused, 400).</p>
+<p>It is live: a reload applies it from each sandbox's next boot. It does not
+protect anyone from a guest's own limit: a guest past its <code>mem_mib</code> and the
+runner's overhead is ended whatever its level, and what it had not saved is
+lost. It needs a Linux runner of this version: an older runner or a Mac's
+refuses the boot (502), and only boots that carry it are refused.</p>
 <h2 id="1-one-client-that-only-runs-commands">1. One client that only runs commands</h2>
 <p>A client gets sandboxes with no network (<code>deny-all</code>, built in) and no capability. The runner and the units are deploy/'s as they are; no gateway is needed. (For a tool you run as yourself, <a href="#8-a-trusted-client-your-own-tool-on-your-own-machine">setup 8</a> is shorter.)</p>
 <p><code>config.toml</code>:</p>
@@ -493,6 +510,7 @@ sudo systemctl restart hostsided
 <ul>
 <li class="toc-2"><a href="#changing-the-config-without-a-restart">Changing the config without a restart</a></li>
 <li class="toc-2"><a href="#private-connection-audit-hs-111">Private connection audit (HS-111)</a></li>
+<li class="toc-2"><a href="#first-to-go-when-memory-runs-out-hs-360">First to go when memory runs out (HS-360)</a></li>
 <li class="toc-2"><a href="#1-one-client-that-only-runs-commands">1. One client that only runs commands</a></li>
 <li class="toc-2"><a href="#2-dependency-installs">2. Dependency installs</a></li>
 <li class="toc-2"><a href="#3-push-a-branch-to-one-repository-and-open-a-pull-request">3. Push a branch to one repository and open a pull request</a></li>

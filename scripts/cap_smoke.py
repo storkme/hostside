@@ -3,7 +3,7 @@
 capability gateway of Proposal 0005 (`R-21`) and the two rules of Proposal
 0006 (`R-22`, `R-23`).
 
-Drives a running hostsided + hostside-runner across thirteen phases (the seventh optional):
+Drives a running hostsided + hostside-runner across fourteen phases (the seventh optional):
   Phase 1 (--sock): no-caps boot (G-15), git-remote-cap presence, inbound
           POST /v1/sandboxes/{name}/stream round-trip + half-close, H-13 refusals.
   Phase 1b (--sock; HS-57): a non-persistent guest crashed by its own root
@@ -52,6 +52,11 @@ Drives a running hostsided + hostside-runner across thirteen phases (the seventh
           branch's or tag's name) and a commit the server lacks are
           broker_clone_failed, the first saying a full id works. Without the URL
           the phase says so and makes no check.
+  Phase 1l (--sock, as root; HS-360): killed_first. Two guests, 512 and 1024 MiB, over a
+          shared limit set for the case on the runner's guests cgroup: the marked one ends
+          out_of_memory and the other goes on, then the marks swapped; each Firecracker's
+          oom_score_adj (1000 marked, 0 not) and a proxy's (0). Bounded by that limit (at
+          most 3 GiB, put back after), each guest's own memory.max and the guests' sizes.
   Phase 2 (--cap-client-sock + --control-sock, against the real hostside-gateway with
           scripts/cap_tool.py behind it):
           guest curl --unix-socket "$HOSTSIDE_CAP_SOCK" -> vsock 1081 -> hostside-gateway-front
@@ -743,6 +748,142 @@ def smoke_peak_memory(sock_path):
     finally:
         if name:
             call(sock_path, "DELETE", f"/v1/sandboxes/{name}")
+
+
+GUESTS_CG = "/sys/fs/cgroup/runner/guests"
+PROXIES_CG = "/sys/fs/cgroup/runner/proxies"
+
+
+def smoke_killed_first(sock_path):
+    """Phase 1l: killed_first (HS-360): two guests over a shared limit, the marked one ends out_of_memory, then swapped.
+
+    The bigger guest (1024 MiB) grows while the smaller (512 MiB) holds 200 MiB. The shared limit is the runner's
+    guests cgroup's own memory.max, set for the case to what the two guests hold then plus 450 MiB, and put back after.
+    Half one marks the smaller: it ends, although the bigger holds more when the kernel chooses. Half two marks the
+    bigger: it ends, and the smaller goes on. Nothing else may run on the runner meanwhile.
+
+    What bounds it: the guests cgroup's memory.max (at most KF_CAP_MIB, else the case is not run), each guest's own
+    memory.max (its size plus the runner's overhead and 128 MiB), and the two guests' sizes (1536 MiB of RAM)."""
+    print(f"\n=== Phase 1l: killed_first (HS-360) ({sock_path}) ===", flush=True)
+    mib = 1 << 20
+    KF_CAP_MIB = 3072
+    was_max = None
+
+    def read(path):
+        with open(path) as f:
+            return f.read().strip()
+
+    def dirs(parent):
+        try:
+            return {d for d in os.listdir(parent) if os.path.isdir(os.path.join(parent, d))}
+        except OSError:
+            return set()
+
+    def adj_of(cg):
+        # A 0 is a process this container cannot see: KVM's own kernel thread for the guest is in its cgroup.
+        procs = [p for p in read(os.path.join(cg, "cgroup.procs")).split() if p != "0"]
+        return [read(f"/proc/{p}/oom_score_adj") for p in procs]
+
+    def create(task, mem, first):
+        before_g, before_p = dirs(GUESTS_CG), dirs(PROXIES_CG)
+        body = {"task": task, "vcpus": 1, "mem_mib": mem, "timeout_ms": 600000}
+        if first:
+            body["killed_first"] = True
+        st, sb = call(sock_path, "POST", "/v1/sandboxes", body)
+        name = sb.get("name") if isinstance(sb, dict) else None
+        new_g, new_p = dirs(GUESTS_CG) - before_g, dirs(PROXIES_CG) - before_p
+        ok = st == 201 and name is not None and len(new_g) == 1
+        check(f"killed_first: create {task} ({mem} MiB{', killed_first' if first else ''})", ok, f"HTTP {st} {sb if st != 201 else ''} guests {sorted(new_g)}")
+        if not ok:
+            raise RuntimeError(f"create {task}")
+        return name, os.path.join(GUESTS_CG, new_g.pop()), [os.path.join(PROXIES_CG, p) for p in new_p]
+
+    def stopped_notice(name):
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            st, got = call(sock_path, "GET", "/v1/notices?wait=30", timeout=60)
+            for n in (got or {}).get("notices", []) if isinstance(got, dict) else []:
+                if n.get("sandbox") == name and n.get("type") == "stopped":
+                    call(sock_path, "POST", f"/v1/notices/{n['id']}/ack")
+                    return n
+            time.sleep(1)
+        return None
+
+    def half(label, small_first):
+        names = []
+        old_max = old_swap = None
+        slug = label.replace(" ", "-")  # a task has no spaces
+        try:
+            small, small_cg, proxies = create(f"kvm-kf-small-{slug}", 512, small_first)
+            names.append(small)
+            big, big_cg, _ = create(f"kvm-kf-big-{slug}", 1024, not small_first)
+            names.append(big)
+            marked_cg, other_cg = (small_cg, big_cg) if small_first else (big_cg, small_cg)
+            marked, other = adj_of(marked_cg), adj_of(other_cg)
+            check(f"killed_first {label}: the marked guest's Firecracker runs at oom_score_adj 1000, the other's at 0", marked == ["1000"] and other == ["0"], f"marked {marked}, other {other}")
+            pa = [a for p in proxies for a in adj_of(p)]
+            check(f"killed_first {label}: its proxy stays at 0", pa != [] and set(pa) == {"0"}, f"{pa}")
+
+            # The smaller holds 200 MiB: a detached command, resident before the bigger grows.
+            held_from = int(read(os.path.join(small_cg, "memory.current")))
+            st, d = call(sock_path, "POST", f"/v1/sandboxes/{small}/commands",
+                         {"command": "python3", "args": ["-c", "import time; b = bytearray(b'x') * (200 << 20); time.sleep(500)"], "detach": True, "timeout_ms": 550000})
+            deadline = time.time() + 60
+            while time.time() < deadline and int(read(os.path.join(small_cg, "memory.current"))) < held_from + 190 * mib:
+                time.sleep(0.5)
+            held = int(read(os.path.join(small_cg, "memory.current")))
+            if not check(f"killed_first {label}: the smaller holds 200 MiB", st in (200, 202) and held >= held_from + 190 * mib, f"HTTP {st} {held_from // mib} -> {held // mib} MiB"):
+                return
+
+            others = dirs(GUESTS_CG) - {os.path.basename(small_cg), os.path.basename(big_cg)}
+            now = int(read(os.path.join(GUESTS_CG, "memory.current")))
+            limit = now + 450 * mib
+            if not check(f"killed_first {label}: only its two guests run, and the shared limit is under {KF_CAP_MIB} MiB", not others and limit <= KF_CAP_MIB * mib, f"others {sorted(others)}, limit {limit // mib} MiB"):
+                return
+            # No swap for the case, where the host has some: else the kernel would swap rather than choose.
+            old_swap = read(os.path.join(GUESTS_CG, "memory.swap.max")) if os.path.exists(os.path.join(GUESTS_CG, "memory.swap.max")) else None
+            if old_swap is not None:
+                with open(os.path.join(GUESTS_CG, "memory.swap.max"), "w") as f:
+                    f.write("0\n")
+            old_max = read(os.path.join(GUESTS_CG, "memory.max"))
+            with open(os.path.join(GUESTS_CG, "memory.max"), "w") as f:
+                f.write(f"{limit}\n")
+
+            # The bigger grows by 600 MiB: past the shared limit at 450, when it holds more than the smaller, and
+            # within it (by some 100 MiB) once the smaller is gone.
+            st, out, err, _ = run_cmd(sock_path, big, "python3 -c 'import time; b = bytearray(b\"x\") * (600 << 20); time.sleep(2); print(len(b))'", timeout_ms=240000, http_timeout=300)
+            big_done = st == 200 and out == str(600 * mib)
+            dead, alive = (small, big) if small_first else (big, small)
+            n = stopped_notice(dead)
+            check(f"killed_first {label}: the marked {'smaller' if small_first else 'bigger'} guest ends out_of_memory", n is not None and n.get("reason") == "out_of_memory", f"{n}")
+            if small_first:
+                check(f"killed_first {label}: the bigger's 600 MiB were had", big_done, f"HTTP {st} out={out!r} err={err!r}")
+            st, out, err, _ = run_cmd(sock_path, alive, "echo still")
+            check(f"killed_first {label}: the {'bigger' if small_first else 'smaller'} goes on", st == 200 and out == "still", f"HTTP {st} out={out!r} err={err!r}")
+            st, sb = call(sock_path, "GET", f"/v1/sandboxes/{alive}")
+            check(f"killed_first {label}: and is running", st == 200 and isinstance(sb, dict) and sb.get("status") == "running", f"HTTP {st} {sb.get('status') if isinstance(sb, dict) else sb}")
+        finally:
+            if old_max is not None:
+                with open(os.path.join(GUESTS_CG, "memory.max"), "w") as f:
+                    f.write(f"{old_max}\n")
+            if old_swap is not None:
+                with open(os.path.join(GUESTS_CG, "memory.swap.max"), "w") as f:
+                    f.write(f"{old_swap}\n")
+            for n in names:
+                call(sock_path, "DELETE", f"/v1/sandboxes/{n}")
+
+    try:
+        was_max = read(os.path.join(GUESTS_CG, "memory.max"))
+    except OSError as e:
+        check("killed_first: the runner's guests cgroup is there", False, repr(e))
+        return
+    for label, small_first in (("smaller marked", True), ("bigger marked", False)):
+        try:
+            half(label, small_first)
+        except (RuntimeError, OSError, ValueError) as e:
+            check(f"killed_first {label}: ran", False, f"{type(e).__name__}: {e}")
+    back = read(os.path.join(GUESTS_CG, "memory.max"))
+    check("killed_first: the guests' shared limit is back as it was", back == was_max, f"{back}, was {was_max}")
 
 
 def smoke_clock(sock_path):
@@ -7699,6 +7840,7 @@ def main():
 
     smoke_no_caps_and_stream(args.sock)
     smoke_peak_memory(args.sock)
+    smoke_killed_first(args.sock)
     smoke_clock(args.sock)
     smoke_console_after_crash(args.sock, args.cap_client_sock, args.broker_log, args.runner_log)
     smoke_console_across_resume(args.sock)

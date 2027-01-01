@@ -73,6 +73,9 @@ pub(super) struct Boot<'a> {
     pub share_base_image: bool,
     /// The client's `guest_cache_keep_mib`, to a runner whose health said it can.
     pub guest_cache_keep_mib: Option<u32>,
+    /// The guest is killed first: the client's `killed_first` in this attempt's config, or
+    /// the sandbox's own create asked. To a runner whose health said it can.
+    pub killed_first: bool,
 }
 
 impl Boot<'_> {
@@ -98,6 +101,7 @@ impl Boot<'_> {
             own: self.own_part.cloned(),
             share_base_image: self.share_base_image.then(|| crate::hex(&crate::sha256(self.client.as_bytes()))),
             guest_cache_keep_mib: self.guest_cache_keep_mib,
+            killed_first: self.killed_first,
         }
     }
 }

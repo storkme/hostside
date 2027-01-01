@@ -260,6 +260,32 @@ async fn new_keeps_for_one_day_by_default_and_reports_both_effective_times() {
     assert!(o.stderr.contains("session ends in "), "{o:?}");
 }
 
+/// `new --killed-first` (HS-360) sends `"killed_first": true`, which reaches the runner's create;
+/// without the flag nothing is sent, and the client's setting decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_killed_first_reaches_the_runner() {
+    let h = start().await;
+    h.sweep(0).await; // the broker's first read of its runner's health
+    let sock = h.sock("assistant");
+    let sent = |h: &H| -> Option<Value> {
+        let req = h.reqs_to("POST", "/v1/vms").into_iter().last().unwrap();
+        serde_json::from_slice::<Value>(&req.body).unwrap().get("killed_first").cloned()
+    };
+    let o = hs(&sock, &["new", "--no-keep", "--killed-first"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(sent(&h), Some(json!(true)));
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(sent(&h), None);
+    // The client's setting on: every create is killed first, the flag or not.
+    let h = start_with(|s| s.replace("[clients.assistant]\n", "[clients.assistant]\nkilled_first = true\n")).await;
+    h.sweep(0).await;
+    let sock = h.sock("assistant");
+    let o = hs(&sock, &["new", "--no-keep"]).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(sent(&h), Some(json!(true)), "the client's setting");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_without_persistence_permission_is_a_throwaway() {
     let h = start_with(|s| s.replace("persistent_allowed = true\nmax_persistent = 2", "persistent_allowed = false\nmax_persistent = 0")).await;

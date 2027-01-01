@@ -486,6 +486,10 @@ impl HelperLauncher {
         if req.cache_keep_mib.is_some() {
             return Err((BootKind::Io, "this runner cannot boot a guest with guest_cache_keep_mib".into()));
         }
+        // And for `killed_first`: a Mac's helper has no OOM score to give a guest.
+        if req.killed_first {
+            return Err((BootKind::Io, "this runner cannot boot a guest with killed_first".into()));
+        }
         let opts = crate::vmconfig::BootOpts {
             daemon_entrypoint: req.daemon_entrypoint.clone(),
             bundle: req.bundle.is_some(),

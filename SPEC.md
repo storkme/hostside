@@ -1902,6 +1902,73 @@ database does not take stops the guest: a create's is then undone as any
 create that failed after its guest was made, and a resume's leaves the row
 as it was. So does the grants write of a `PUT …/grants`, one statement.
 
+### First to go when memory runs out (killed_first)
+
+Two levels only. A guest boots at today's, the default and the most
+protected, or as **first to go** (`killed_first`): when the host's OOM
+killer must end a process, it ends such a guest before any other.
+
+- `[clients.<name>] killed_first = true` marks every sandbox of that client.
+  A boolean, false when absent. Live: a reload takes it, and it applies
+  from each sandbox's next boot (a create or a resume). A guest already
+  running keeps the level it booted with.
+- A create may ask for itself, `"killed_first": true`, but only to be easier
+  to kill. Left out, the client's setting is the sandbox's. `false` is
+  accepted while the client's setting is off, and changes nothing. `false`
+  while the client's setting is on is refused, `broker_bad_request` (400):
+  "killed_first: false cannot be had: this client's sandboxes are the
+  first to go when the host runs out of memory (the operator's
+  killed_first), and a create may only make itself easier to kill, not
+  harder. Leave the field out". It is judged after `source` and before
+  the grants. A value that is not a boolean is `broker_bad_request`.
+- The sandbox's row keeps the create's own ask (a migration adds the column,
+  0 for every sandbox made before it). A boot is first to go when the
+  client's setting says so at that boot, or the row does. So a client's
+  setting turned off spares its sandboxes from their next boot, except those
+  whose create asked.
+- A copy (`source.from`) and a create from an environment inherit nothing:
+  each is first to go only by its own create's ask or its client's setting.
+  An environment's defaults cannot hold it (`sandbox.killed_first` is
+  `broker_refused`, as any key not listed there).
+- It is shown neither in the sandbox's object, nor in `GET /v1/status`,
+  nor in the `stopped` notice. A guest it ended ends as any guest the host's
+  OOM killer ended: `out_of_memory`.
+- **Going back to a broker from before** this: it refuses a config that has
+  `killed_first`, so take the key out first. It ignores what a create asked.
+
+The broker sends the runner `"killed_first": true` at the create and at each
+start of such a sandbox (never `false`), and only to a runner whose health
+says `killed_first: true`. A runner whose health does not say so (one from
+before the field, a Mac's), or one that refuses the field, is not booted
+without it: the create or the resume is refused, `broker_upstream` (502),
+with the words of whichever asked. The client's setting: "this client's
+sandboxes are the first to go when the host runs out of memory
+(killed_first), and this host's runner cannot do that, so the sandbox was
+not started. An operator's fix: a newer runner on Linux, or the setting
+off". A create's own ask alone: "this sandbox's create asked that it be the
+first to go when the host runs out of memory (killed_first), and this
+host's runner cannot do that, so the sandbox was not started. A create
+without killed_first is not refused for it; an operator's fix: a newer
+runner on Linux". A create before the broker's first read of the health is
+refused too; one that asks nothing is never refused for it.
+
+On Linux the runner starts such a guest's Firecracker at `oom_score_adj`
+1000, the most; every other process it starts stays at 0, and the runner
+itself below (docs/runner.md, *First to go*). Where two guests are both first to
+go, the kernel ends the one that holds more.
+
+What it does not do:
+
+- It orders guests against each other when the host's memory, or the
+  memory the runner's guests share (the unit's `MemoryMax`), runs out. It
+  makes no guest safe: a guest at the default is ended if nothing marked is
+  left to end.
+- A guest past its own memory limit (its size and the runner's overhead:
+  docs/runner.md) is ended whatever its level, and so is a guest whose
+  kernel ends its own processes inside the VM (a command's `oom`).
+- What a killed guest had not saved is lost, as at any `out_of_memory` end:
+  a persistent sandbox's disk is as the guest last wrote it.
+
 ### Narrowing a grant's scope
 
 A grant's scope (which repositories, which branch prefix, which values a
@@ -3987,7 +4054,8 @@ described under *Secret-shape check*. The `audit_connections` boolean
 is described under *The audit* (HS-111); it defaults to false. The
 `share_base_image` boolean is described under *A shared base image*; it
 defaults to false. `guest_cache_keep_mib` is described under *A kept file
-cache*; it is off when absent. Invalid values, unknown grant references, a
+cache*; it is off when absent. `killed_first` is described under *First to
+go when memory runs out*; it defaults to false. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 `--check-config`, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:

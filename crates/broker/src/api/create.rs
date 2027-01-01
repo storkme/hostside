@@ -438,6 +438,8 @@ fn write_starting(call: &Call, asked: &mut Asked, env: Option<&Env>, runner: &st
         // remembered apart from whether the field can be sent to this runner, as the guest
         // options (`make_guest`) say it.
         App::asks_connections(&call.cfg, &ctx.client),
+        // HS-360: the create's own ask alone; the client's setting is read at each boot.
+        plan.killed_first,
     )?;
     // Register while the database lock still protects the newly inserted row from the sweep.
     let creating = app.creating(id);
@@ -486,8 +488,11 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
         own_part,
         share_base_image: App::asks_shared_image(&call.cfg, &ctx.client),
         guest_cache_keep_mib: App::cache_keep_of(&call.cfg, &ctx.client),
+        killed_first: App::kills_first_of(&call.cfg, &ctx.client) || plan.killed_first,
     }
     .opts(a);
+    // Whose ask it is, for a refusal's words: the create's, when the client's setting is off.
+    let by_create = plan.killed_first && !App::kills_first_of(&call.cfg, &ctx.client);
     // Refused rather than booted without it: a runner whose health did not say it can boot
     // from a shared image (one from before the setting, a Mac's) is not asked at all.
     if guest_opts.share_base_image.is_some() && !ctx.app.runner_shares(&runner.name) {
@@ -497,10 +502,18 @@ async fn make_guest(call: &Call<'_>, meta: &mut Meta, asked: &Asked, new: &Start
     if guest_opts.guest_cache_keep_mib.is_some() && !ctx.app.runner_keeps_cache(&runner.name) {
         return (started_ms, Err(RunnerError::CannotKeepCache));
     }
+    // And for `killed_first`: never booted at the default level instead.
+    if guest_opts.killed_first && !ctx.app.runner_kills_first(&runner.name) {
+        return (started_ms, Err(RunnerError::CannotKillFirst { by_create }));
+    }
     let made = meta
         .timings
         .timed_both("runner", "boot", runner.create(&new.vm_id, plan.vcpus, plan.mem_mb, disk, &names, any_name, deadline_ms, guest_opts))
-        .await;
+        .await
+        .map_err(|e| match e {
+            RunnerError::CannotKillFirst { .. } => RunnerError::CannotKillFirst { by_create },
+            e => e,
+        });
     (started_ms, made)
 }
 

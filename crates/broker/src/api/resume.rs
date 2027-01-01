@@ -606,14 +606,20 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
         // The sandbox's client's setting now, whatever it was at the create.
         share_base_image: App::asks_shared_image(&call.cfg, &row.client),
         guest_cache_keep_mib: App::cache_keep_of(&call.cfg, &row.client),
+        // The client's setting now, or the sandbox's own create asked (its row).
+        killed_first: App::kills_first_of(&call.cfg, &row.client) || row.killed_first,
     }
     .opts(a);
+    let by_create = row.killed_first && !App::kills_first_of(&call.cfg, &row.client);
     // As a create: refused rather than booted without it, the runner not asked.
     if guest_opts.share_base_image.is_some() && !ctx.app.runner_shares(&runner.name) {
         return Err(RunnerError::CannotShare);
     }
     if guest_opts.guest_cache_keep_mib.is_some() && !ctx.app.runner_keeps_cache(&runner.name) {
         return Err(RunnerError::CannotKeepCache);
+    }
+    if guest_opts.killed_first && !ctx.app.runner_kills_first(&runner.name) {
+        return Err(RunnerError::CannotKillFirst { by_create });
     }
     meta
         .timings
@@ -623,6 +629,10 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
             runner.start(vm_id, row.vcpus, row.mem_mb.unwrap_or(1024), &network.names, network.any_name, deadline_ms, guest_opts),
         )
         .await
+        .map_err(|e| match e {
+            RunnerError::CannotKillFirst { .. } => RunnerError::CannotKillFirst { by_create },
+            e => e,
+        })
 }
 
 /// HS-251: a start refused before it booted anything needs no mark: cleared here,
@@ -634,7 +644,7 @@ async fn start(call: &Call<'_>, meta: &mut Meta, row: &Row, runner: &runner::Run
 /// booted: the mark stays, to be settled.
 fn settle_refused_start(app: &App, row: &Row, e: &RunnerError) {
     let refused_before_boot = match e {
-        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache => true,
+        RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache | RunnerError::CannotKillFirst { .. } => true,
         RunnerError::Refused { status, code, .. } => *status < 500 && code != "conflict",
         RunnerError::Unreachable(_) => false,
     };

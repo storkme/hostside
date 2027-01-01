@@ -455,6 +455,18 @@ impl BrokerError {
             "this client's sandboxes boot with a kept file cache (guest_cache_keep_mib), and this host's runner cannot do that, so the sandbox was not started. An operator's fix: a newer runner on Linux, or the setting off",
         )
     }
+    /// The sandbox is to be the first its host's OOM killer takes (`killed_first`), and this
+    /// host's runner cannot boot a guest so (its health does not say it can: a runner from
+    /// before the setting, or a Mac's). Nothing was booted, and never at the default level
+    /// instead. `by_create`: the client's setting is off, and the sandbox's create asked.
+    pub fn runner_cannot_kill_first(by_create: bool) -> Self {
+        let message = if by_create {
+            "this sandbox's create asked that it be the first to go when the host runs out of memory (killed_first), and this host's runner cannot do that, so the sandbox was not started. A create without killed_first is not refused for it; an operator's fix: a newer runner on Linux"
+        } else {
+            "this client's sandboxes are the first to go when the host runs out of memory (killed_first), and this host's runner cannot do that, so the sandbox was not started. An operator's fix: a newer runner on Linux, or the setting off"
+        };
+        Self::new(StatusCode::BAD_GATEWAY, "broker_upstream", message)
+    }
     /// This host's runner answered a key renewal with its router's 404 (`not_found`, "no such
     /// call"): it is from before key renewals and has no such call (HS-200). The runner's 404
     /// and `not_found` travel, as `broker_upstream`'s do; the sentence is the broker's own.

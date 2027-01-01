@@ -201,6 +201,13 @@ profiles = ["deps-npm", "deps-e2e"]
 # Needs a Linux runner and a guest image of this version: on an older runner
 # or a Mac's, a create or a resume is refused (SPEC.md, *A kept file cache*).
 # guest_cache_keep_mib = 1536
+# This client's sandboxes are the first to go when the host runs out of
+# memory: their Firecracker runs at oom_score_adj 1000, everything else at 0
+# (off unless set). A guest past its own memory limit is ended whatever its
+# level. Live for a reload, from each sandbox's next boot. Needs a Linux
+# runner of this version: on an older runner or a Mac's, a create or a
+# resume is refused (SPEC.md, *First to go when memory runs out*).
+# killed_first = true
 # No allow-all profile for the assistant.
 
 # Two clients, sharing a uid and a budget: the broker tells

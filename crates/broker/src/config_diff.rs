@@ -255,6 +255,7 @@ fn client_(d: &mut Diff, key: &str, o: &ClientCfg, n: &ClientCfg, runners: (&str
         audit_connections,
         share_base_image,
         guest_cache_keep_mib,
+        killed_first,
         extend_max_ms,
         mem_mib_max,
         mem_mib_default,
@@ -310,6 +311,8 @@ fn client_(d: &mut Diff, key: &str, o: &ClientCfg, n: &ClientCfg, runners: (&str
     d.value(k("audit_connections"), o.audit_connections, *audit_connections);
     d.value(k("share_base_image"), o.share_base_image, *share_base_image);
     d.value(k("guest_cache_keep_mib"), Opt(o.guest_cache_keep_mib), Opt(*guest_cache_keep_mib));
+    // Read at each boot: a running sandbox has it from its next.
+    d.value(k("killed_first"), o.killed_first, *killed_first);
     d.value(k("extend_max_ms"), Written_(o.extend_max_ms, ow.extend_max_ms), Written_(*extend_max_ms, *w_extend));
     d.value(k("mem_mib_max"), Written_(o.mem_mib_max, ow.mem_mib_max), Written_(*mem_mib_max, *w_mem));
     d.value(k("mem_mib_default"), o.mem_mib_default, *mem_mib_default);
@@ -366,6 +369,17 @@ mod tests {
         let lines: Vec<&str> = d.live.iter().map(|c| c.line.as_str()).collect();
         assert_eq!(lines, ["sweep.idle_secs: 600 -> 300", "clients.bot.idle_secs: none -> 60", "clients.bot.grants.git: added"]);
         assert!(!format!("{d:?}").contains("not-to-be-seen"));
+    }
+
+    /// `killed_first` is live: read at each boot, it reaches a running sandbox at its next.
+    #[test]
+    fn killed_first_is_live_and_says_its_values() {
+        let d = compare(&cfg("", ""), &cfg("killed_first = true\n", ""));
+        assert!(d.restart.is_empty(), "{d:?}");
+        assert_eq!(d.live, vec![Change { key: "clients.bot.killed_first".into(), line: "clients.bot.killed_first: false -> true".into() }]);
+        let d = compare(&cfg("killed_first = true\n", ""), &cfg("killed_first = false\n", ""));
+        assert_eq!(d.live.iter().map(|c| c.line.as_str()).collect::<Vec<_>>(), ["clients.bot.killed_first: true -> false"]);
+        assert_eq!(compare(&cfg("killed_first = false\n", ""), &cfg("", "")), Diff::default(), "false is what none says");
     }
 
     #[test]

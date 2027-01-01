@@ -617,7 +617,7 @@ async fn a_body_over_the_runner_s_limit_is_refused_by_the_broker_and_never_sent(
         own_grants: vec![],
         audit_connections: false,
         own: None,
-        share_base_image: None, guest_cache_keep_mib: None,
+        share_base_image: None, guest_cache_keep_mib: None, killed_first: false,
     };
     let deadline_ms = hostsided::runner::Deadline::At(hostsided::now_ms() + 60_000);
     let disk = json!({"new_mib": 1024});

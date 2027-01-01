@@ -174,6 +174,7 @@ environment*).
 | `disk` | string: a size | your client's, or `from`'s disk size | `disk_mib` |
 | `timeout` | string: a duration | your client's, or `from`'s default | `timeout_ms` (the session's) |
 | `keep_failed` | string: a duration | `"24h"` | `snapshot_expiry_ms`, with `"persistent": true` |
+| `killed_first` | `true` or `false` | `false`: your client's setting decides | `"killed_first": true` when true (the build's sandbox is the first to go when the host runs out of memory: SPEC.md, *First to go when memory runs out*); nothing when false. Not a key of `[sandbox]`: an environment holds no such default (*since HS-360*) |
 
 - **`setup`** is relative, its parts joined by `/`, none of them empty, `.`
   or `..`. It names a regular-file entry of the walk (not a symlink, and not

@@ -1444,6 +1444,7 @@ pub async fn run_import(c: &Client, opts: &ImportOpts, json_out: bool) -> Result
         disk_mib: opts.disk_mib.or(Some(manifest.disk_mib)),
         timeout_ms: opts.timeout_ms,
         wait_ms: opts.wait_ms,
+        killed_first: opts.killed_first,
         grants: opts.grants.clone(),
         for_ms: opts.for_ms,
         env: Vec::new(),

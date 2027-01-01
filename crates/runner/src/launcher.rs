@@ -65,6 +65,10 @@ pub struct BootRequest<'a> {
     /// to keep the guest's file cache near this many MiB. Only ever asked of a launcher whose
     /// `keeps_guest_cache` is true.
     pub cache_keep_mib: Option<u32>,
+    /// `killed_first`: the guest's Firecracker is the first its host's OOM killer takes
+    /// (`oom_score_adj` 1000 where the others are at 0). Only ever asked of a launcher whose
+    /// `kills_first` is true.
+    pub killed_first: bool,
     /// A create's boot: the console starts empty. A start's goes on after the last boot's.
     pub fresh_console: bool,
     pub new_workspace: bool,
@@ -254,6 +258,11 @@ pub trait Launcher: Send + Sync {
     fn keeps_guest_cache(&self) -> bool {
         false
     }
+    /// Whether this launcher can boot a guest the host's OOM killer takes first
+    /// (`BootRequest::killed_first`). The health says it; a request for it is refused otherwise.
+    fn kills_first(&self) -> bool {
+        false
+    }
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>>;
     /// Clears what a boot that stopped half-way (its task gone, so nothing undid it) left of a
     /// guest, or what a session left whose process would not die when it ended (asked again at
@@ -365,6 +374,8 @@ pub struct FakeBehaviours {
     pub no_shared_root: bool,
     /// The fake launcher cannot boot with `guest_cache_keep_mib` (a Mac's helper).
     pub no_cache_keep: bool,
+    /// The fake launcher cannot boot a guest with `killed_first` (a Mac's helper).
+    pub no_killed_first: bool,
 }
 
 /// A boot recorded by [`FakeLauncher`], for tests.
@@ -383,6 +394,8 @@ pub struct RecordedBoot {
     pub limits: crate::config::Limits,
     /// The boot's `guest_cache_keep_mib`.
     pub cache_keep_mib: Option<u32>,
+    /// The boot's `killed_first`.
+    pub killed_first: bool,
 }
 
 /// What the fake launcher and its guests share.
@@ -480,6 +493,10 @@ impl Launcher for FakeLauncher {
         !self.state.behaviours.lock().unwrap().no_cache_keep
     }
 
+    fn kills_first(&self) -> bool {
+        !self.state.behaviours.lock().unwrap().no_killed_first
+    }
+
     fn boot<'a>(&'a self, req: BootRequest<'a>) -> BoxFut<'a, Result<Booted, BootError>> {
         Box::pin(async move {
             let call_start = Instant::now();
@@ -494,6 +511,7 @@ impl Launcher for FakeLauncher {
                 shared_root: req.shared_root,
                 limits: req.limits,
                 cache_keep_mib: req.cache_keep_mib,
+                killed_first: req.killed_first,
             });
             let b = self.state.behaviours.lock().unwrap().clone();
             tokio::time::sleep(b.boot_delay).await;

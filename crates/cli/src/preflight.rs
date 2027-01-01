@@ -262,6 +262,7 @@ mod tests {
             mem: None,
             disk: None,
             timeout: None,
+            killed_first: false,
             keep_failed_ms: 86_400_000,
             sandbox: Defaults::default(),
         }

@@ -1775,6 +1775,70 @@ never left saying one session's grants beside another's names. A write the
 database does not take stops the guest: a create's is then undone as any
 create that failed after its guest was made, and a resume's leaves the row
 as it was. So does the grants write of a <code>PUT …/grants</code>, one statement.</p>
+<h3 id="first-to-go-when-memory-runs-out-killedfirst">First to go when memory runs out (killed_first)</h3>
+<p>Two levels only. A guest boots at today's, the default and the most
+protected, or as <strong>first to go</strong> (<code>killed_first</code>): when the host's OOM
+killer must end a process, it ends such a guest before any other.</p>
+<ul>
+<li><code>[clients.&lt;name&gt;] killed_first = true</code> marks every sandbox of that client.
+A boolean, false when absent. Live: a reload takes it, and it applies
+from each sandbox's next boot (a create or a resume). A guest already
+running keeps the level it booted with.</li>
+<li>A create may ask for itself, <code>"killed_first": true</code>, but only to be easier
+to kill. Left out, the client's setting is the sandbox's. <code>false</code> is
+accepted while the client's setting is off, and changes nothing. <code>false</code>
+while the client's setting is on is refused, <code>broker_bad_request</code> (400):
+"killed_first: false cannot be had: this client's sandboxes are the
+first to go when the host runs out of memory (the operator's
+killed_first), and a create may only make itself easier to kill, not
+harder. Leave the field out". It is judged after <code>source</code> and before
+the grants. A value that is not a boolean is <code>broker_bad_request</code>.</li>
+<li>The sandbox's row keeps the create's own ask (a migration adds the column,
+0 for every sandbox made before it). A boot is first to go when the
+client's setting says so at that boot, or the row does. So a client's
+setting turned off spares its sandboxes from their next boot, except those
+whose create asked.</li>
+<li>A copy (<code>source.from</code>) and a create from an environment inherit nothing:
+each is first to go only by its own create's ask or its client's setting.
+An environment's defaults cannot hold it (<code>sandbox.killed_first</code> is
+<code>broker_refused</code>, as any key not listed there).</li>
+<li>It is shown neither in the sandbox's object, nor in <code>GET /v1/status</code>,
+nor in the <code>stopped</code> notice. A guest it ended ends as any guest the host's
+OOM killer ended: <code>out_of_memory</code>.</li>
+<li><strong>Going back to a broker from before</strong> this: it refuses a config that has
+<code>killed_first</code>, so take the key out first. It ignores what a create asked.</li>
+</ul>
+<p>The broker sends the runner <code>"killed_first": true</code> at the create and at each
+start of such a sandbox (never <code>false</code>), and only to a runner whose health
+says <code>killed_first: true</code>. A runner whose health does not say so (one from
+before the field, a Mac's), or one that refuses the field, is not booted
+without it: the create or the resume is refused, <code>broker_upstream</code> (502),
+with the words of whichever asked. The client's setting: "this client's
+sandboxes are the first to go when the host runs out of memory
+(killed_first), and this host's runner cannot do that, so the sandbox was
+not started. An operator's fix: a newer runner on Linux, or the setting
+off". A create's own ask alone: "this sandbox's create asked that it be the
+first to go when the host runs out of memory (killed_first), and this
+host's runner cannot do that, so the sandbox was not started. A create
+without killed_first is not refused for it; an operator's fix: a newer
+runner on Linux". A create before the broker's first read of the health is
+refused too; one that asks nothing is never refused for it.</p>
+<p>On Linux the runner starts such a guest's Firecracker at <code>oom_score_adj</code>
+1000, the most; every other process it starts stays at 0, and the runner
+itself below (docs/runner.md, <em>First to go</em>). Where two guests are both first to
+go, the kernel ends the one that holds more.</p>
+<p>What it does not do:</p>
+<ul>
+<li>It orders guests against each other when the host's memory, or the
+memory the runner's guests share (the unit's <code>MemoryMax</code>), runs out. It
+makes no guest safe: a guest at the default is ended if nothing marked is
+left to end.</li>
+<li>A guest past its own memory limit (its size and the runner's overhead:
+docs/runner.md) is ended whatever its level, and so is a guest whose
+kernel ends its own processes inside the VM (a command's <code>oom</code>).</li>
+<li>What a killed guest had not saved is lost, as at any <code>out_of_memory</code> end:
+a persistent sandbox's disk is as the guest last wrote it.</li>
+</ul>
 <h3 id="narrowing-a-grants-scope">Narrowing a grant's scope</h3>
 <p>A grant's scope (which repositories, which branch prefix, which values a
 placeholder may take) comes from the client's config alone. A create, a
@@ -3641,7 +3705,8 @@ described under <em>Secret-shape check</em>. The <code>audit_connections</code> 
 is described under <em>The audit</em> (HS-111); it defaults to false. The
 <code>share_base_image</code> boolean is described under <em>A shared base image</em>; it
 defaults to false. <code>guest_cache_keep_mib</code> is described under <em>A kept file
-cache</em>; it is off when absent. Invalid values, unknown grant references, a
+cache</em>; it is off when absent. <code>killed_first</code> is described under <em>First to
+go when memory runs out</em>; it defaults to false. Invalid values, unknown grant references, a
 scope name that is not one of the client's and unknown keys are refused by
 <code>--check-config</code>, which also prints, for each client with grants, one line
 naming them (a grant that takes a named scope says so:
@@ -5296,6 +5361,7 @@ applies in the body.</em></p>
 <li class="toc-3"><a href="#a-shared-base-image">A shared base image</a></li>
 <li class="toc-3"><a href="#a-kept-file-cache">A kept file cache</a></li>
 <li class="toc-2"><a href="#capabilities">Capabilities</a></li>
+<li class="toc-3"><a href="#first-to-go-when-memory-runs-out-killedfirst">First to go when memory runs out (killed_first)</a></li>
 <li class="toc-3"><a href="#narrowing-a-grants-scope">Narrowing a grant's scope</a></li>
 <li class="toc-3"><a href="#limits-for-one-sandbox">Limits for one sandbox</a></li>
 <li class="toc-3"><a href="#a-grant-with-a-time-limit">A grant with a time limit</a></li>

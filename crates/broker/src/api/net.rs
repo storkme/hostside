@@ -85,7 +85,7 @@ pub(crate) async fn swap_network(
             let applied_maybe = match &e {
                 RunnerError::Refused { status, .. } => *status >= 500,
                 RunnerError::Unreachable(_) => true,
-                RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache => false,
+                RunnerError::TooBig(_) | RunnerError::BeforeOwn | RunnerError::CannotShare | RunnerError::CannotKeepCache | RunnerError::CannotKillFirst { .. } => false,
             };
             if !(applied_maybe || change == Change::End) {
                 return Err(Failed { error: app.runner_err(row, e, what), stopped: false });

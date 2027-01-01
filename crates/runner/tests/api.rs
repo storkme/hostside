@@ -3124,7 +3124,7 @@ fn create_req(id: &str) -> hostside_runner::runtime::CreateReq {
         own_grants: vec![],
         audit_connections: false,
         own: None,
-        share_base_image: None, guest_cache_keep_mib: None,
+        share_base_image: None, guest_cache_keep_mib: None, killed_first: false,
     }
 }
 
@@ -3197,7 +3197,7 @@ async fn delete_clears_a_create_and_a_start_that_stopped_half_way() {
         own_grants: vec![],
                 audit_connections: false,
                 own: None,
-                share_base_image: None, guest_cache_keep_mib: None,
+                share_base_image: None, guest_cache_keep_mib: None, killed_first: false,
             };
             rt.start("v-1", req).await
         }
@@ -6160,5 +6160,87 @@ async fn guest_cache_keep_is_refused_rather_than_ignored() {
     let (status, _, body) = http(&sock, "POST", "/v1/vms/v-2/start", Some(&cache_start_body(Some(63))), &[]);
     assert_eq!((status, code(&body)), (400, "bad_request".into()));
     assert_eq!(fake.state.boots.lock().unwrap().len(), boots);
+    server.abort();
+}
+
+/// A create's body with `killed_first` set to `first` (any JSON), or without it.
+fn first_create_body(id: &str, first: Option<serde_json::Value>) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&create_body(id, now_ms() + 60_000)).unwrap();
+    if let Some(f) = first {
+        v["killed_first"] = f;
+    }
+    v.to_string()
+}
+
+fn first_start_body(first: Option<bool>) -> String {
+    let mut v = serde_json::json!({"vcpus": 1, "mem_mib": 1024, "names": [], "deadline_ms": now_ms() + 60_000});
+    if let Some(f) = first {
+        v["killed_first"] = serde_json::json!(f);
+    }
+    v.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_first_reaches_the_boot_at_a_create_and_a_start() {
+    let (_dir, _rt, fake, server, sock) = setup("killed-first", Limits::default(), Some(8));
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["killed_first"], true);
+    let last = || fake.state.boots.lock().unwrap().last().cloned().unwrap();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&first_create_body("v-1", Some(serde_json::json!(true)))), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    assert!(last().killed_first);
+    // False and absent: as ever.
+    for (id, first) in [("v-2", Some(serde_json::json!(false))), ("v-3", None)] {
+        let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&first_create_body(id, first)), &[]);
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        assert!(!last().killed_first, "{id}");
+    }
+    // What is no boolean is refused, nothing made.
+    let boots = fake.state.boots.lock().unwrap().len();
+    let (status, _, _) = http(&sock, "POST", "/v1/vms", Some(&first_create_body("v-4", Some(serde_json::json!("true")))), &[]);
+    assert_eq!(status, 400);
+    assert_eq!(fake.state.boots.lock().unwrap().len(), boots);
+
+    // A start carries the setting of its own call, never the create's.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&first_start_body(None)), &[]);
+    assert_eq!(status, 200);
+    assert_eq!((last().id.as_str(), last().killed_first), ("v-1", false));
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-1/stop", None, &[]);
+    assert_eq!(status, 200);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-1/start", Some(&first_start_body(Some(true))), &[]);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!((last().id.as_str(), last().killed_first), ("v-1", true));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_first_is_refused_by_a_runner_that_cannot() {
+    let (dir, _rt, fake, server, sock) = setup("killed-first-refused", Limits::default(), Some(8));
+    let code = |body: &[u8]| json(body)["error"]["code"].as_str().unwrap().to_string();
+    let message = |body: &[u8]| json(body)["error"]["message"].as_str().unwrap().to_string();
+    // A runner whose launcher cannot (a Mac's): its health says so, and a create is refused.
+    fake.set(|b| b.no_killed_first = true);
+    let (_, _, body) = http(&sock, "GET", "/v1/health", None, &[]);
+    assert_eq!(json(&body)["killed_first"], false);
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&first_create_body("v-1", Some(serde_json::json!(true)))), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()), "{}", String::from_utf8_lossy(&body));
+    assert!(message(&body).contains("killed_first"));
+    assert!(fake.state.boots.lock().unwrap().is_empty(), "nothing booted without it");
+    assert!(!dir.path().join("state/vms/v-1").exists());
+    // False is what it does: taken.
+    let (status, _, body) = http(&sock, "POST", "/v1/vms", Some(&first_create_body("v-2", Some(serde_json::json!(false)))), &[]);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+
+    // A start too: the guest stays stopped, and is not booted without the setting.
+    let (status, _, _) = http(&sock, "POST", "/v1/vms/v-2/stop", None, &[]);
+    assert_eq!(status, 200);
+    let boots = fake.state.boots.lock().unwrap().len();
+    let (status, _, body) = http(&sock, "POST", "/v1/vms/v-2/start", Some(&first_start_body(Some(true))), &[]);
+    assert_eq!((status, code(&body)), (400, "bad_request".into()), "{}", String::from_utf8_lossy(&body));
+    assert!(message(&body).contains("killed_first"));
+    assert_eq!(fake.state.boots.lock().unwrap().len(), boots);
+    assert_eq!(get(&sock, "v-2")["state"], "stopped");
     server.abort();
 }

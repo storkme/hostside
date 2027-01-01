@@ -108,6 +108,10 @@ pub struct Recipe {
     pub disk: Option<(String, u64)>,
     /// A duration: the recipe's own string, and ms.
     pub timeout: Option<(String, u64)>,
+    /// `killed_first = true`: the build's sandbox is the first the host's OOM killer takes
+    /// (HS-360), sent as `"killed_first": true`. Not a default of `[sandbox]`: an environment
+    /// keeps none.
+    pub killed_first: bool,
     pub keep_failed_ms: u64,
     pub sandbox: Defaults,
 }
@@ -748,6 +752,7 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
         mem: None,
         disk: None,
         timeout: None,
+        killed_first: false,
         keep_failed_ms: 86_400_000,
         sandbox: Defaults::default(),
     };
@@ -798,6 +803,10 @@ fn parse(text: &str, name: &str, entries: &[Entry], unread: &[Vec<u8>]) -> Resul
             "mem" => r.mem = p.size(k, v),
             "disk" => r.disk = p.size(k, v),
             "timeout" => r.timeout = p.duration(k, v),
+            "killed_first" => match v.as_bool() {
+                Some(b) => r.killed_first = b,
+                None => p.add(k, "true or false"),
+            },
             "keep_failed" => {
                 if let Some((_, ms)) = p.duration(k, v) {
                     r.keep_failed_ms = ms;
@@ -1299,6 +1308,9 @@ pub fn create_body(r: &Recipe) -> Value {
     }
     if let Some((_, v)) = &r.timeout {
         b["timeout_ms"] = json!(v);
+    }
+    if r.killed_first {
+        b["killed_first"] = json!(true);
     }
     if let Some(f) = &r.from {
         b["source"] = json!({"environment": f});
@@ -1908,6 +1920,13 @@ mod tests {
             create_body(&from),
             json!({"persistent": true, "snapshot_expiry_ms": 7_200_000, "profile": "p", "grant_set": "read", "source": {"environment": "rust-base"}})
         );
+        // killed_first (HS-360): the build's create alone; `[sandbox]` has no such default.
+        let first = |v: &str| recipe(&format!("setup = \"setup.sh\"\nprofile = \"p\"\nkilled_first = {v}\n"));
+        assert_eq!(create_body(&first("true"))["killed_first"], json!(true));
+        assert!(create_body(&first("false")).get("killed_first").is_none(), "false is what no field says");
+        assert_eq!(put_body(&first("true"), "b", digest)["sandbox"], json!({}), "the environment keeps none");
+        assert_eq!(table("setup = \"setup.sh\"\nprofile = \"p\"\nkilled_first = \"yes\"\n"), ["recipe.toml: killed_first: true or false"]);
+        assert_eq!(table("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nkilled_first = true\n").len(), 1, "not a key of [sandbox]");
         // Each form of keep.
         let keep = |k: &str| put_body(&recipe(&format!("setup = \"setup.sh\"\nprofile = \"p\"\n[sandbox]\nkeep = {k}\n")), "b", digest)["sandbox"].clone();
         assert_eq!(keep("false"), json!({"persistent": false}));

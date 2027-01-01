@@ -562,6 +562,9 @@ fn create_body(n: &New) -> Value {
     if let Some(t) = n.timeout_ms {
         body["timeout_ms"] = Value::from(t);
     }
+    if n.killed_first {
+        body["killed_first"] = json!(true);
+    }
     if let Some(sel) = &n.grants {
         grants_into(&mut body, sel);
     }
@@ -2931,6 +2934,8 @@ mod tests {
         assert_eq!(resume_body(None, None, Some(90_000), None), json!({"wait_ms": 90_000}));
         assert_eq!(resume_body(None, Some(SessionTimeout::Ms(7_200_000)), None, None), json!({"timeout_ms": 7_200_000}));
         assert_eq!(resume_body(None, Some(SessionTimeout::NoEnd), None, None), json!({"timeout_ms": "none"}));
+        // --killed-first is a true, sent; without it nothing is, so the client's setting decides.
+        assert_eq!(create_body(&New { killed_first: true, ..New::default() }), json!({"killed_first": true}));
         // --no-keep is a false, sent: it overrides an environment's keeping default.
         assert_eq!(create_body(&New { no_keep: true, ..New::default() }), json!({"persistent": false}));
         assert_eq!(create_body(&New { keep: Some(0), ..New::default() }), json!({"persistent": true}));

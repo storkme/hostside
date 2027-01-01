@@ -666,7 +666,7 @@ pub async fn ps(args: &[String], now_ms: i64) -> Result<String, String> {
             Ok(Err(runner::RunnerError::Refused { code, .. })) => Err(format!("refused the list ({})", clean(&code))),
             Ok(Err(runner::RunnerError::Unreachable(why))) => Err(clean(&why)),
             // A list builds no body, and carries no part: neither is answered to it.
-            Ok(Err(runner::RunnerError::TooBig(_))) | Ok(Err(runner::RunnerError::BeforeOwn)) | Ok(Err(runner::RunnerError::CannotShare)) | Ok(Err(runner::RunnerError::CannotKeepCache)) => Err("an answer the broker cannot use".into()),
+            Ok(Err(runner::RunnerError::TooBig(_))) | Ok(Err(runner::RunnerError::BeforeOwn)) | Ok(Err(runner::RunnerError::CannotShare)) | Ok(Err(runner::RunnerError::CannotKeepCache)) | Ok(Err(runner::RunnerError::CannotKillFirst { .. })) => Err("an answer the broker cannot use".into()),
             Err(_) => Err("did not answer in time".into()),
         };
         live.insert(name.clone(), listed);

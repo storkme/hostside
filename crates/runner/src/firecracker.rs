@@ -22,7 +22,7 @@ use crate::console;
 use crate::image::{Ident, Linked};
 use crate::jail::Jail;
 use crate::launcher::{wait_on, waited_now, BootError, BootKind, BootRequest, Booted, BoxFut, Final, GuestHandle, Launcher, Stale, Waited, CONSOLE_DRAIN_WAIT, HALT_CONNECT};
-use crate::linux::JailerDrop;
+use crate::linux::{JailerDrop, KilledFirst};
 use crate::os::{self, Bounds};
 use crate::proxy::{self, Counters, Policy, ProxyProcess};
 use crate::records::Collected;
@@ -80,6 +80,10 @@ impl Launcher for RealLauncher {
     }
 
     fn keeps_guest_cache(&self) -> bool {
+        true
+    }
+
+    fn kills_first(&self) -> bool {
         true
     }
 
@@ -317,8 +321,14 @@ impl RealLauncher {
             }
         };
         let cmd = jailer_command(cfg, &req, &self.cg.parent_cgroup());
-        let mut child = match spawn_jailer(&self.spawner, cmd, stdin_r, con_w, con_w2).await {
-            Ok(c) => c,
+        let mut child = match spawn_jailer(&self.spawner, cmd, stdin_r, con_w, con_w2, req.killed_first).await {
+            Ok((c, missed)) => {
+                if missed {
+                    // Not the boot's failure: the guest runs at 0, as every other guest.
+                    tracing::warn!(id = req.id, "the guest was to be killed first (killed_first), and its oom_score_adj of 1000 was not written: it runs at 0, as every other guest");
+                }
+                c
+            }
             Err(e) => {
                 let ended = shutdown_sides(proxy, cap_front).await;
                 return Err(if ended { made(BootKind::Jailer, e) } else { BootError::after_abort(BootKind::Jailer, e.to_string(), false) });
@@ -698,21 +708,61 @@ impl GuestHandle for RealGuest {
 
 /// The jailer's command, forked from the spawner's thread with the parent-death signal: its
 /// stdio are the pipes the runner made (`std::io::pipe`: close on exec, so nothing leaks in).
+/// With `killed_first` its `oom_score_adj` is 1000, not 0; the flag beside the child is true
+/// when that write failed (the child runs at 0 then), for the caller to log.
 async fn spawn_jailer(
+    spawner: &Spawner,
+    cmd: Command,
+    stdin: std::io::PipeReader,
+    stdout: std::io::PipeWriter,
+    stderr: std::io::PipeWriter,
+    killed_first: bool,
+) -> io::Result<(std::process::Child, bool)> {
+    spawn_jailer_at(spawner, cmd, stdin, stdout, stderr, killed_first.then_some(crate::linux::OOM_SCORE_ADJ)).await
+}
+
+/// [`spawn_jailer`], the file a `killed_first` child writes 1000 to named (a test names one
+/// that is not there, to see the failure's way).
+async fn spawn_jailer_at(
     spawner: &Spawner,
     mut cmd: Command,
     stdin: std::io::PipeReader,
     stdout: std::io::PipeWriter,
     stderr: std::io::PipeWriter,
-) -> io::Result<std::process::Child> {
-    let drop = JailerDrop { parent_pid: spawner.parent_pid() };
-    // Safety: prctl and getppid alone.
+    killed_first: Option<&'static std::ffi::CStr>,
+) -> io::Result<(std::process::Child, bool)> {
+    use std::os::fd::AsRawFd as _;
+    // The child's word that its 1000 was not written: a socket pair, close-on-exec (std makes
+    // it so), made here before the fork. The child writes its byte before its exec, and the
+    // spawn returns only after the exec, so a read once it has returned finds the byte if one
+    // was written; it never waits (non-blocking).
+    let said = match killed_first {
+        Some(file) => {
+            let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            Some((file, reader, writer))
+        }
+        None => None,
+    };
+    let jailer_drop = JailerDrop { parent_pid: spawner.parent_pid(), killed_first: said.as_ref().map(|(file, _, w)| KilledFirst { file, missed: w.as_raw_fd() }) };
+    // Safety: prctl, getppid, the write of `oom_score_adj` and one byte's write alone
+    // (`JailerDrop::apply`); the writer's descriptor stays open here until the spawn returns.
     unsafe {
-        cmd.pre_exec(move || drop.apply());
+        cmd.pre_exec(move || jailer_drop.apply());
     }
     cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
-    spawner.spawn(cmd).await
+    let child = spawner.spawn(cmd).await?;
+    let missed = match said {
+        Some((_, mut reader, writer)) => {
+            drop(writer);
+            let mut byte = [0u8; 1];
+            matches!(std::io::Read::read(&mut reader, &mut byte), Ok(1))
+        }
+        None => false,
+    };
+    Ok((child, missed))
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -730,7 +780,7 @@ mod tests {
             limits: cfg.limits, disk: Path::new("work.ext4"),
             disk_size_bytes: 67_108_864, daemon_entrypoint: None, bundle: None,
             cap_enabled: false, audit_connections: false, console_lock: console::new_lock(),
-            image: &cfg.image, fresh_console: true, new_workspace: true, shared_root: false, cache_keep_mib: None,
+            image: &cfg.image, fresh_console: true, new_workspace: true, shared_root: false, cache_keep_mib: None, killed_first: false,
         };
         let cmd = jailer_command(&cfg, &req, "hostside/guests");
         let args: Vec<_> = cmd.get_args().collect();
@@ -775,13 +825,66 @@ mod tests {
         let err_w = out_w.try_clone().unwrap();
         let mut cmd = Command::new("cat");
         cmd.arg("/proc/self/oom_score_adj");
-        let mut child = spawn_jailer(&spawner, cmd, stdin_r, out_w, err_w).await.expect("the child starts");
+        let (mut child, missed) = spawn_jailer(&spawner, cmd, stdin_r, out_w, err_w, false).await.expect("the child starts");
         let mut text = String::new();
         std::io::Read::read_to_string(&mut out_r, &mut text).unwrap();
         assert!(child.wait().unwrap().success(), "{text}");
         assert_eq!(text.trim(), "0", "the jailer's child is at 0, not at the 100 it inherited");
+        assert!(!missed);
         // Back to 0, for the other tests of this process.
         let _ = std::fs::write(own, "0\n");
+    }
+
+    /// The jailer's process and what it execs, read from `/proc/<pid>/oom_score_adj`, as the
+    /// host's OOM killer reads it: 1000 with `killed_first`, 0 without. A raise needs no
+    /// privilege; the 0 is read only where this process can be at 0 itself.
+    #[tokio::test]
+    async fn a_killed_first_jailer_starts_at_oom_score_adj_1000() {
+        let at_zero = std::fs::write("/proc/self/oom_score_adj", "0\n").is_ok();
+        let (spawner, _thread) = Spawner::new();
+        let adj_of = |first: bool| {
+            let spawner = &spawner;
+            async move {
+                let (stdin_r, _stdin_w) = std::io::pipe().unwrap();
+                let (_out_r, out_w) = std::io::pipe().unwrap();
+                let err_w = out_w.try_clone().unwrap();
+                let mut cmd = Command::new("sleep");
+                cmd.arg("60");
+                let (mut child, missed) = spawn_jailer(spawner, cmd, stdin_r, out_w, err_w, first).await.expect("the child starts");
+                let adj = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id())).unwrap();
+                child.kill().unwrap();
+                child.wait().unwrap();
+                (adj.trim().to_string(), missed)
+            }
+        };
+        assert_eq!(adj_of(true).await, ("1000".to_string(), false), "the first to go");
+        if at_zero {
+            assert_eq!(adj_of(false).await, ("0".to_string(), false), "as every other guest");
+        }
+    }
+
+    /// The write of 1000 fails (its file is not there): the child runs at 0, as every other
+    /// guest, its boot goes on, and the flag says so for the log.
+    #[tokio::test]
+    async fn a_killed_first_write_that_fails_runs_the_guest_at_zero_and_says_so() {
+        // At 100 (a raise), so that the child's 0 is its own doing, as in the test above.
+        let own = "/proc/self/oom_score_adj";
+        if std::fs::write(own, "0\n").is_err() || std::fs::write(own, "100\n").is_err() {
+            eprintln!("skipping: this process's oom_score_adj cannot be moved between 0 and 100 here");
+            return;
+        }
+        let (spawner, _thread) = Spawner::new();
+        let (stdin_r, _stdin_w) = std::io::pipe().unwrap();
+        let (_out_r, out_w) = std::io::pipe().unwrap();
+        let err_w = out_w.try_clone().unwrap();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        let (mut child, missed) = spawn_jailer_at(&spawner, cmd, stdin_r, out_w, err_w, Some(c"/nonexistent-hostside/oom_score_adj")).await.expect("the child starts all the same");
+        let adj = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id())).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::fs::write(own, "0\n");
+        assert_eq!((adj.trim(), missed), ("0", true), "at 0, not at the 100 it inherited");
     }
 
     #[test]

@@ -719,3 +719,35 @@ async fn a_reload_during_the_send_of_the_one_before_is_not_forgotten() {
     held.open.notify_one();
     h.until("the second reload's hosts", |h| h.on_runner(&name).1 == ["docs.github.com"]).await;
 }
+
+/// `killed_first` (HS-360) is live, read at each boot: a reload that turns it on says so, sends
+/// nothing to a sandbox that runs, and the sandbox's next boot carries it; turned off, the next
+/// boot does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_first_reaches_a_running_sandbox_at_its_next_boot() {
+    let r = reloading(|s| s).await;
+    let h = &r.h;
+    h.sweep(0).await; // the broker's first read of its runner's health
+    let name = h.create("chatbot-a", json!({"persistent": true})).await;
+    let first = |path: &str| {
+        let req = h.reqs_to("POST", path).into_iter().last().unwrap();
+        serde_json::from_slice::<Value>(&req.body).unwrap().get("killed_first").cloned()
+    };
+    assert_eq!(first("/v1/vms"), None);
+    let before = h.reqs().len();
+    r.write(|s| s.replace("[clients.chatbot-a]\n", "[clients.chatbot-a]\nkilled_first = true\n"));
+    let said = r.reload().await;
+    assert_eq!(said.code, 0, "{said:?}");
+    assert_eq!(said.out[1], "  clients.chatbot-a.killed_first: false -> true");
+    let vm = h.vm_id(&name);
+    assert!(h.reqs()[before..].iter().all(|q| !q.path.contains(&vm)), "nothing is sent to the running sandbox");
+    assert_eq!(h.stop("chatbot-a", &name).await.status, 200);
+    assert_eq!(h.call("chatbot-a", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await.status, 200);
+    assert_eq!(first("/start"), Some(json!(true)), "from its next boot");
+    // Off again: the sandbox's create asked nothing, so its next boot is at the default level.
+    r.write(|s| s.replace("killed_first = true\n", ""));
+    assert_eq!(r.reload().await.out[1], "  clients.chatbot-a.killed_first: true -> false");
+    assert_eq!(h.stop("chatbot-a", &name).await.status, 200);
+    assert_eq!(h.call("chatbot-a", "POST", &format!("/v1/sandboxes/{name}/resume"), Some(json!({}))).await.status, 200);
+    assert_eq!(first("/start"), None);
+}

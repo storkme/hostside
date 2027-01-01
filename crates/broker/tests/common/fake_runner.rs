@@ -384,6 +384,9 @@ pub struct Fake {
     /// What the health says of `guest_cache_keep`; None leaves the field out, and a body that
     /// carries `guest_cache_keep_mib` is then refused in serde's words, as a runner from before it.
     pub guest_cache_keep: Option<bool>,
+    /// What the health says of `killed_first`; None leaves the field out, and a body that
+    /// carries the field is then refused in serde's words, as a runner from before it.
+    pub killed_first: Option<bool>,
     /// What a create's or a start's does with `own`, a client's own capabilities (proposal 0013).
     pub own: Own,
     /// The next runner request answers with this status and body.
@@ -647,6 +650,7 @@ impl Default for Fake {
             connection_audit: Some(true),
             share_base_image: Some(true),
             guest_cache_keep: Some(true),
+            killed_first: Some(true),
             own: Own::Take,
             fail_next: None,
             fail_next_raw: None,
@@ -1208,6 +1212,14 @@ fn own_part(f: &FakeRef, jb: &Value) -> Result<(), Response> {
             Some(true) => {}
         }
     }
+    // `killed_first`, the same way.
+    if jb.get("killed_first").is_some() {
+        match f.lock().unwrap().killed_first {
+            None => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "the body: Failed to deserialize the JSON body into the target type: unknown field `killed_first`, expected one of `id`, `vcpus`")),
+            Some(false) => return Err(error(StatusCode::BAD_REQUEST, "bad_request", "killed_first: this runner cannot boot a guest with it")),
+            Some(true) => {}
+        }
+    }
     if jb.get("own").is_none() {
         return older_own_grants(f, jb);
     }
@@ -1483,6 +1495,9 @@ async fn answer(f: &FakeRef, method: Method, uri: Uri, headers: HeaderMap, body:
             }
             if let Some(keep) = g.guest_cache_keep {
                 body["guest_cache_keep"] = json!(keep);
+            }
+            if let Some(first) = g.killed_first {
+                body["killed_first"] = json!(first);
             }
             ok(body)
         }

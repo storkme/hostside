@@ -102,6 +102,10 @@ pub struct CreatePlan {
     pub limits: crate::sandbox_limits::Limits,
     /// A trusted client's secret shape in its `env`, recorded and not refused.
     pub secret: Option<SecretFound>,
+    /// The create asked `"killed_first": true`: kept in its row, and every boot of it is
+    /// killed first. False when it left the field out (its client's setting decides, at each
+    /// boot) or said `false` to a client whose setting is off.
+    pub killed_first: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +268,8 @@ const CREATE_FIELDS: &[&str] = &[
     "own",
     // The named network grants (proposal 0019), taken out of the body before `plan_create`.
     "network",
+    // HS-360: the sandbox is the first the host's OOM killer takes.
+    "killed_first",
 ];
 const COMMAND_FIELDS: &[&str] = &[
     "command",
@@ -695,6 +701,7 @@ pub fn plan_create(
         },
         Some(_) => return Err(source_shape()),
     };
+    let killed_first = opt_killed_first(a, m)?;
     let own_granted = own_granted(m, own);
     let (grants, grant_set) = match parse_grant_selection(a, m, own)? {
         Some((g, gs)) => (g, gs),
@@ -729,7 +736,21 @@ pub fn plan_create(
         scopes,
         limits,
         secret,
+        killed_first,
     })
+}
+
+/// A create's `killed_first` (HS-360): `true` makes the sandbox the first the host's OOM killer
+/// takes, at every boot of it. Left out: the client's setting decides, at each boot. A create
+/// may only make itself easier to kill, so `false` while the client's setting is on is refused,
+/// never taken and ignored; `false` otherwise is what the sandbox is, and taken.
+fn opt_killed_first(a: &ClientCfg, m: &Map<String, Value>) -> Result<bool, BrokerError> {
+    match opt_bool(m, "killed_first")? {
+        Some(false) if a.killed_first => Err(BrokerError::bad(
+            "killed_first: false cannot be had: this client's sandboxes are the first to go when the host runs out of memory (the operator's killed_first), and a create may only make itself easier to kill, not harder. Leave the field out",
+        )),
+        asked => Ok(asked == Some(true)),
+    }
 }
 
 // ------------------------------------------------------------ environments (HS-88)

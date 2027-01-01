@@ -868,6 +868,18 @@ impl App {
         self.last_health(runner, |h| h.guest_cache_keep).unwrap_or(false)
     }
 
+    /// Whether the runner's health said it can boot a guest with `killed_first`, at the sweep's
+    /// last read of it: false before the first read, and for a runner from before the field or
+    /// a Mac's.
+    pub(crate) fn runner_kills_first(&self, runner: &str) -> bool {
+        self.last_health(runner, |h| h.killed_first).unwrap_or(false)
+    }
+
+    /// Whether the operator set `killed_first` for this client, in this config.
+    pub(crate) fn kills_first_of(cfg: &Config, client: &str) -> bool {
+        cfg.clients.get(client).is_some_and(|c| c.killed_first)
+    }
+
     /// The operator's `guest_cache_keep_mib` for this client; None when it is not set.
     pub(crate) fn cache_keep_of(cfg: &Config, client: &str) -> Option<u32> {
         cfg.clients.get(client).and_then(|c| c.guest_cache_keep_mib)

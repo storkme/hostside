@@ -96,6 +96,7 @@ at the next pass.
 | a client's `grants` | keeps those it holds until its next change of grants, one's timed end, or its resume |
 | `timeout_max_ms`, `extend_max_ms` | keeps the end it has. Its next extend, resume and command go by the new limit |
 | a budget, or `[limits]` | is not ended or slowed. Its next call goes by the new numbers |
+| a client's `killed_first` | keeps the level it booted with. Its next boot (a create, a resume) goes by the new value, or by its create's own ask |
 
 Taking a host out of a profile does not close it on a sandbox without named
 grants: `hostsided control revoke` does, but it closes the sandbox's whole
@@ -151,6 +152,29 @@ Deploy this version's broker, runner and proxy together before enabling it
 recorded off and lost). Read individual rows with `hostsided audit
 --kind connection`; the session row flags loss and capping. Rows share audit
 retention and can be lost on failure; [SPEC.md](../SPEC.md#connection-audit-hs-111) defines fields and limitations.
+
+## First to go when memory runs out (HS-360)
+
+A client whose sandboxes may go first, a batch job's beside a person's:
+
+```toml
+[clients.batch]
+killed_first = true
+```
+
+When the host's memory, or the runner unit's `MemoryMax`, runs out, the
+kernel ends that client's guests before any other process (their
+Firecracker runs at `oom_score_adj` 1000; everything else the runner starts
+at 0). Their `stopped` notice says `out_of_memory`, as any such end does; the
+level is shown nowhere else. A create of any client may ask the same for
+itself, `"killed_first": true` (`hostside new --killed-first`); a create of
+this client cannot ask to be spared (`false` is refused, 400).
+
+It is live: a reload applies it from each sandbox's next boot. It does not
+protect anyone from a guest's own limit: a guest past its `mem_mib` and the
+runner's overhead is ended whatever its level, and what it had not saved is
+lost. It needs a Linux runner of this version: an older runner or a Mac's
+refuses the boot (502), and only boots that carry it are refused.
 
 ## 1. One client that only runs commands
 

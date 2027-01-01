@@ -369,6 +369,10 @@ pub struct Health {
     /// false on a Mac.
     #[serde(default)]
     pub guest_cache_keep: Option<bool>,
+    /// The runner can boot a guest its host's OOM killer takes first: a create or a start may
+    /// carry `killed_first`. Absent from an older runner; false on a Mac.
+    #[serde(default)]
+    pub killed_first: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -392,6 +396,10 @@ pub struct GuestOpts<'a> {
     pub share_base_image: Option<String>,
     /// The client's `guest_cache_keep_mib`. Sent only to a runner whose health said it can.
     pub guest_cache_keep_mib: Option<u32>,
+    /// The guest is the first its host's OOM killer takes (`killed_first`: the client's
+    /// setting now, or the sandbox's create asked). Sent, as `true`, only to a runner whose
+    /// health said it can; false sends no field.
+    pub killed_first: bool,
 }
 
 /// A create's or a resume's `own`, the client's own capabilities (proposal 0013; docs/cap.md,
@@ -460,6 +468,9 @@ fn put_guest_opts(body: &mut Value, opts: GuestOpts<'_>) {
     if let Some(mib) = opts.guest_cache_keep_mib {
         obj.insert("guest_cache_keep_mib".into(), json!(mib));
     }
+    if opts.killed_first {
+        obj.insert("killed_first".into(), json!(true));
+    }
 }
 
 /// The words of serde's refusal of the `own_grants` field by a runner from before it (HS-206).
@@ -509,6 +520,12 @@ pub enum RunnerError {
     /// health did not say it can (an older runner, a Mac's), or it refused the field. Nothing
     /// was booted, and never without the setting.
     CannotKeepCache,
+    /// The guest is to be killed first (`killed_first`) and this runner cannot boot it so: its
+    /// health did not say it can (an older runner, a Mac's), or it refused the field. Nothing
+    /// was booted, and never at the default level instead. `by_create`: the client's setting
+    /// is off, and it is the sandbox's create that asked (the create's or resume's caller sets
+    /// it; the runner's refusal is read as `false` and set there).
+    CannotKillFirst { by_create: bool },
 }
 
 /// The `where` and `word` of an `own_refused` answer (the former may carry a capability's
@@ -536,6 +553,7 @@ impl std::fmt::Debug for RunnerError {
             RunnerError::BeforeOwn => f.write_str("BeforeOwn"),
             RunnerError::CannotShare => f.write_str("CannotShare"),
             RunnerError::CannotKeepCache => f.write_str("CannotKeepCache"),
+            RunnerError::CannotKillFirst { .. } => f.write_str("CannotKillFirst"),
         }
     }
 }
@@ -554,6 +572,7 @@ impl RunnerError {
             RunnerError::BeforeOwn => ("before_own", None),
             RunnerError::CannotShare => ("cannot_share", None),
             RunnerError::CannotKeepCache => ("cannot_keep_cache", None),
+            RunnerError::CannotKillFirst { .. } => ("cannot_kill_first", None),
         }
     }
 
@@ -796,6 +815,7 @@ impl Runner {
         let carried_own = body.get("own").is_some();
         let carried_share = body.get("share_base_image").is_some();
         let carried_cache = body.get("guest_cache_keep_mib").is_some();
+        let carried_first = body.get("killed_first").is_some();
         let grants = grants_sent(&body);
         let bytes = Bytes::from(body.to_string());
         if bytes.len() > BODY_MAX {
@@ -807,6 +827,7 @@ impl Runner {
             // cannot, in its own): what the host lacks, as when its health says so.
             RunnerError::Refused { ref code, ref message, .. } if carried_share && code == "bad_request" && message.contains("share_base_image") => RunnerError::CannotShare,
             RunnerError::Refused { ref code, ref message, .. } if carried_cache && code == "bad_request" && message.contains("guest_cache_keep_mib") => RunnerError::CannotKeepCache,
+            RunnerError::Refused { ref code, ref message, .. } if carried_first && code == "bad_request" && message.contains("killed_first") => RunnerError::CannotKillFirst { by_create: false },
             e if carried_own => e.closed_for_own(&grants),
             e => e.before_own_grants(),
         })
@@ -1245,6 +1266,10 @@ pub fn map_err(e: RunnerError, what: &str) -> BrokerError {
         RunnerError::CannotKeepCache => {
             warn!(what, "the client's guest_cache_keep_mib is set and this host's runner cannot boot with it: refused, nothing booted");
             BrokerError::runner_cannot_keep_cache()
+        }
+        RunnerError::CannotKillFirst { by_create } => {
+            warn!(what, by_create, "the sandbox is to be killed first (killed_first) and this host's runner cannot boot it so: refused, nothing booted");
+            BrokerError::runner_cannot_kill_first(by_create)
         }
         RunnerError::Refused { status, code, message, grant, own: _, reason, over } => match code.as_str() {
             "deadline_passed" => {

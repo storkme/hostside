@@ -366,6 +366,15 @@ pub struct ClientCfg {
     /// not say it can (an older runner, a Mac's) is refused, never booted without it.
     #[serde(default)]
     pub guest_cache_keep_mib: Option<u32>,
+    /// This client's sandboxes are the first the host's OOM killer takes, before any other
+    /// guest, when the guests' shared limit or the host runs out of memory: their Firecracker
+    /// runs at `oom_score_adj` 1000 where every other guest is at 0. Read at each boot, so a
+    /// change reaches a running sandbox at its next resume. Off when absent. A create may ask
+    /// it for itself (`"killed_first": true`), and while it is on, a create's `false` is
+    /// refused. A create or a resume on a runner whose health does not say it can (an older
+    /// runner, a Mac's) is refused, never booted without it.
+    #[serde(default)]
+    pub killed_first: bool,
     /// One extend's most. 10 min when absent (2026-12-06).
     #[serde(default = "default_extend_max_ms")]
     pub extend_max_ms: u64,
@@ -3090,6 +3099,17 @@ mod tests {
         }
         let err = Config::parse(&format!("{BASE}\nguest_cache_keep_mib = 63\n")).unwrap_err();
         assert!(err.contains("at least 64"), "{err}");
+    }
+
+    #[test]
+    fn killed_first_is_off_by_default_and_a_boolean() {
+        assert!(!Config::parse(BASE).unwrap().clients["assistant"].killed_first);
+        assert!(Config::parse(&format!("{BASE}\nkilled_first = true\n")).unwrap().clients["assistant"].killed_first);
+        assert!(!Config::parse(&format!("{BASE}\nkilled_first = false\n")).unwrap().clients["assistant"].killed_first);
+        for bad in ["1", "\"true\"", "\"yes\""] {
+            let err = Config::parse(&format!("{BASE}\nkilled_first = {bad}\n")).unwrap_err();
+            assert!(err.contains("killed_first"), "{bad}: {err}");
+        }
     }
 
     #[test]
